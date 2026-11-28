@@ -4,6 +4,8 @@ Principal Dev Harness coordinates coding workflows that help teams produce high-
 
 The coordinator delegates coding tasks to existing agent harnesses such as Codex and OpenCode. Those harnesses manage their own model calls and tools.
 
+Follow the [architecture rules](RULES.md).
+
 ## Run tests
 
 From the repository root, use [mise](https://mise.jdx.dev/) to install Python and run the tests.
