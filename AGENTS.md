@@ -15,4 +15,6 @@ mise exec -- python -m unittest discover -s tests -v
 
 Put Python scripts in `scripts/` and add test modules named `test_*.py` in `tests/`. The starter test checks that the scripts directory exists and that its Python files compile.
 
+The test suite also checks that the pinned Python runtime can read TOML with `tomllib` and run a SQLite query with `sqlite3`.
+
 GitHub Actions runs the same test command on pull requests and pushes to `master`.
