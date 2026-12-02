@@ -1,3 +1,4 @@
+import sys
 from dataclasses import replace
 
 from workflow_step import RunContext, StepError, WorkflowStep
@@ -21,6 +22,17 @@ def validated_input_types(context: RunContext, config: dict[str, object]) -> dic
     return types
 
 
+def prompt_for_value(name: str, kind: str) -> str:
+    while True:
+        try:
+            value = input(f"{name} ({kind}): ")
+        except EOFError as error:
+            raise StepError("input_ended", name) from error
+        if kind == "optional" or value.strip():
+            return value
+        print(f"{name} is required.", file=sys.stderr)
+
+
 class Step(WorkflowStep):
     def validate(self, context: RunContext, config: dict[str, object]) -> None:
         validated_input_types(context, config)
@@ -33,15 +45,10 @@ class Step(WorkflowStep):
             if context.cli_inputs:
                 value = context.cli_inputs.get(name, "")
             else:
-                try:
-                    value = input(f"{name} ({kind}): ")
-                except EOFError as error:
-                    raise StepError("input_ended", name) from error
+                value = prompt_for_value(name, kind)
             if value.strip():
                 settings[name] = value
                 provided.append(name)
-            elif kind == "mandatory":
-                raise StepError("input_required", name)
 
         if context.observation is not None:
             context.observation.record_input("source", "arguments" if context.cli_inputs else "prompt")

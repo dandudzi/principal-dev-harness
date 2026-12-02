@@ -568,7 +568,21 @@ steps: [$title_input, $author_input, $probe]
                 self.assertIn(expected, result.stderr)
                 self.assertFalse(self.database.exists())
 
-    def test_blank_mandatory_answer_stops_before_saving_settings(self):
+    def test_blank_mandatory_answers_retry_the_same_field(self):
+        self.write_workflow(WORK_SETTINGS + "steps: [$work_settings]\n")
+        result = self.run_script(answers="\n \t\nreview\n\n")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("work-name (mandatory):"), 3)
+        self.assertEqual(result.stderr.count("work-name is required."), 2)
+        self.assertGreater(result.stdout.index("issue-key (optional):"), result.stdout.rindex("work-name"))
+        self.assertEqual(list(self.rows().values()), [{"work-name": "review", "dir": "./.plans/review"}])
+        self.assertEqual(
+            self.database_rows("SELECT status FROM worklog ORDER BY id"),
+            [("running",), ("succeeded",)],
+        )
+
+    def test_input_ending_during_a_mandatory_retry_stops_before_saving_settings(self):
         self.write_workflow(WORK_SETTINGS + "steps: [$work_settings]\n")
         result = self.run_script(answers="\n")
 
@@ -580,7 +594,7 @@ steps: [$title_input, $author_input, $probe]
             self.database_rows(
                 "SELECT status, error_category FROM worklog WHERE origin_id IS NULL AND status = 'failed'"
             ),
-            [("failed", "input_required")],
+            [("failed", "input_ended")],
         )
 
 
