@@ -1,0 +1,41 @@
+settings:
+  work-name:
+    type: mandatory
+  dir: ./.plans/{work-name}
+  issue-key:
+    type: optional
+
+work_settings:
+  type: command_line_input
+  script_path: scripts/work_settings.py
+  input:
+    - work-name
+    - issue-key
+
+articulate_problem:
+  type: interactive
+  agent: default
+  harness: codex
+  initial_prompt: "Work with user to create well structure problem that will be solved in next steps."
+  output:
+    - file:
+        name: problem_definition.md
+        template: problem_definition.md.template
+
+problem_definition:
+  type: interactive
+  agent: default
+  harness: codex
+  initial_prompt: "/$skills[0] 'cat(file[0])'"
+  skills:
+    - grilling
+  input:
+    - file:
+        name: problem_definition.md
+        type: mandatory
+
+steps:
+  - $work_settings
+  # Enable these steps when their scripts are ready.
+  # - $articulate_problem
+  # - $problem_definition

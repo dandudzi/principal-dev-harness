@@ -10,7 +10,7 @@ class ParseWorkflowTests(unittest.TestCase):
     def run_parser(self, contents):
         script = Path(__file__).resolve().parents[1] / "scripts" / "parse_workflow.py"
         with TemporaryDirectory() as directory:
-            workflow_file = Path(directory) / "workflow.toml"
+            workflow_file = Path(directory) / "workflow.yml"
             workflow_file.write_text(contents, encoding="utf-8")
             return subprocess.run(
                 [sys.executable, str(script), str(workflow_file)],
@@ -19,22 +19,56 @@ class ParseWorkflowTests(unittest.TestCase):
             )
 
     def test_parser_preserves_step_order(self):
-        result = self.run_parser('steps = ["run_tests", "review_code"]')
+        result = self.run_parser(
+            """\
+settings: {}
+problem_definition:
+  agent: default
+  harness: codex
+  skills: [grilling]
+review:
+  agent: default
+steps:
+  - $problem_definition
+  - $review
+"""
+        )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), ["run_tests", "review_code"])
+        workflow = json.loads(result.stdout)
+        self.assertEqual(workflow["steps"], ["$problem_definition", "$review"])
+        self.assertEqual(
+            workflow["problem_definition"],
+            {"agent": "default", "harness": "codex", "skills": ["grilling"]},
+        )
 
     def test_parser_rejects_missing_or_invalid_steps(self):
-        for contents in ('name = "review"', 'steps = "review_code"', 'steps = ["review_code", 2]'):
+        for contents in ("name: review", "steps: review", "steps: [review]", "steps: [{plain: 2}]"):
             with self.subTest(contents=contents):
-                result = self.run_parser(contents)
+                result = self.run_parser(f"settings: {{}}\n{contents}")
 
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("steps must be an array of strings", result.stderr)
+                self.assertIn("steps", result.stderr)
 
-    def test_parser_reports_invalid_toml(self):
-        result = self.run_parser('steps = ["review_code"')
+    def test_parser_reports_missing_settings_when_steps_are_valid(self):
+        result = self.run_parser("steps: [$review]\nreview: {}")
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("workflow.toml", result.stderr)
+        self.assertIn("missing settings", result.stderr)
+
+    def test_parser_requires_settings_mapping(self):
+        result = self.run_parser("settings: {}\nsteps: []")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        for settings in ("null", "review", "[]"):
+            with self.subTest(settings=settings):
+                result = self.run_parser(f"settings: {settings}\nsteps: []")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("settings must be a mapping", result.stderr)
+
+    def test_parser_reports_invalid_yaml(self):
+        result = self.run_parser("steps: [review")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("workflow.yml", result.stderr)
         self.assertNotIn("Traceback", result.stderr)

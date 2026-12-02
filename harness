@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+python="$root/.venv/bin/python"
+if [ ! -x "$python" ]; then
+    printf '%s\n' 'Create the project virtual environment. See AGENTS.md.' >&2
+    exit 1
+fi
+
+exec "$python" "$root/scripts/main.py" "$root/examples/workflow.yml" "$@"

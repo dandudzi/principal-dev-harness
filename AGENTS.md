@@ -6,13 +6,19 @@ The coordinator delegates coding tasks to existing agent harnesses such as Codex
 
 Follow the [architecture rules](RULES.md).
 
+## Run the workflow
+
+After you set up the virtual environment below, run `./harness` from the repository root. The example workflow prompts for a work name and an optional issue key, then saves them in SQLite. Enable the two interactive steps when their scripts are ready.
+
 ## Run tests
 
-From the repository root, use [mise](https://mise.jdx.dev/) to install Python and run the tests.
+From the repository root, use [mise](https://mise.jdx.dev/) to install Python. Install the project dependencies in a virtual environment and run the tests there.
 
 ```sh
 mise install --locked
-mise exec -- python -m unittest discover -s tests -v
+mise exec -- python -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
 Put Python scripts in `scripts/` and add test modules named `test_*.py` in `tests/`. The starter test checks that the scripts directory exists and that its Python files compile.

@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -28,6 +29,14 @@ def apply_migrations() -> None:
             database.execute(f"PRAGMA user_version = {version}")
 
         database.execute("COMMIT")
+
+
+def save_run_settings(run_id: str, settings: dict[str, str]) -> None:
+    with closing(sqlite3.connect(DATABASE_PATH, autocommit=True)) as database:
+        database.execute(
+            "INSERT INTO run_settings (run_id, settings) VALUES (?, ?)",
+            (run_id, json.dumps(settings)),
+        )
 
 
 if __name__ == "__main__":

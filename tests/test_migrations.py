@@ -15,9 +15,9 @@ class MigrationTests(unittest.TestCase):
         shutil.copytree(scripts, self.root / "scripts")
         self.migrations = self.root / "scripts" / "migrations"
         self.migrations.mkdir(exist_ok=True)
-        self.command = [sys.executable, "scripts/main.py"]
+        self.command = [sys.executable, "scripts/setup.py"]
 
-    def test_main_applies_migrations_in_numeric_order_once(self):
+    def test_setup_applies_migrations_in_numeric_order_once(self):
         (self.migrations / "0010_migration.sql").write_text(
             "INSERT INTO migration_probe VALUES (10);", encoding="utf-8"
         )
@@ -34,10 +34,12 @@ class MigrationTests(unittest.TestCase):
 
     def test_failed_migration_rolls_back_pending_changes(self):
         subprocess.run(self.command, cwd=self.root, check=True)
-        (self.migrations / "0002_migration.sql").write_text(
+        with closing(sqlite3.connect(self.root / "db.sqlite3")) as database:
+            (applied_version,) = database.execute("PRAGMA user_version").fetchone()
+        (self.migrations / f"{applied_version + 1:04d}_migration.sql").write_text(
             "CREATE TABLE migration_probe (version INTEGER);", encoding="utf-8"
         )
-        (self.migrations / "0003_migration.sql").write_text(
+        (self.migrations / f"{applied_version + 2:04d}_migration.sql").write_text(
             "INSERT INTO missing_table VALUES (3);", encoding="utf-8"
         )
 
@@ -50,5 +52,5 @@ class MigrationTests(unittest.TestCase):
             probe = database.execute(
                 "SELECT name FROM sqlite_schema WHERE name = 'migration_probe'"
             ).fetchone()
-        self.assertEqual(version, (1,))
+        self.assertEqual(version, (applied_version,))
         self.assertIsNone(probe)

@@ -9,12 +9,12 @@ from tempfile import TemporaryDirectory
 
 
 class SetupTests(unittest.TestCase):
-    def test_main_creates_tables_and_preserves_rows_on_repeat(self):
+    def test_setup_creates_tables_and_preserves_rows_on_repeat(self):
         scripts = Path(__file__).resolve().parents[1] / "scripts"
         with TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copytree(scripts, root / "scripts")
-            command = [sys.executable, "scripts/main.py"]
+            command = [sys.executable, "scripts/setup.py"]
             subprocess.run(command, cwd=root, check=True)
 
             with closing(sqlite3.connect(root / "db.sqlite3", autocommit=True)) as db:
