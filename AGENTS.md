@@ -10,6 +10,8 @@ Follow the [architecture rules](RULES.md).
 
 After you set up the virtual environment below, run `./harness` from the repository root. The example workflow prompts for a work name and an optional issue key, then saves them in SQLite. Enable the two interactive steps when their scripts are ready.
 
+The terminal shows the run ID, the current step, and its elapsed time. Run `./harness history <run-id>` to read the saved run and step history.
+
 ## Run tests
 
 From the repository root, use [mise](https://mise.jdx.dev/) to install Python. Install the project dependencies in a virtual environment and run the tests there.

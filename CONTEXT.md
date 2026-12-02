@@ -22,4 +22,6 @@ Principal Dev Harness runs coding workflows. A workflow file defines the steps a
 | --- | --- |
 | Run state | The information that describes a workflow run at a given time, including its progress and known step outcomes. |
 | Step outcome | The result of a workflow step in a specific run, such as success or failure. |
-| Run event | A record of something that occurs during a workflow run, such as a step starting or failing. |
+| Step status change | A record in `worklog` of how a step progressed during a run. |
+| Step observation | Safe input and output details reported by a step during one execution. |
+| Workflow message | A command, domain event, or integration event exchanged by scripts or steps. |

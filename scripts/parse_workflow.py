@@ -7,8 +7,18 @@ import yaml
 
 
 def parse_workflow(path: str | Path) -> dict:
-    with Path(path).open(encoding="utf-8") as workflow_file:
-        workflow = yaml.safe_load(workflow_file)
+    return parse_workflow_document(Path(path).read_bytes())
+
+
+def parse_workflow_document(contents: bytes) -> dict:
+    try:
+        workflow = yaml.safe_load(contents.decode("utf-8"))
+    except UnicodeDecodeError as error:
+        raise ValueError("the workflow file must use UTF-8") from error
+    except yaml.YAMLError as error:
+        mark = getattr(error, "problem_mark", None)
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ValueError(f"invalid workflow YAML{location}") from error
 
     if not isinstance(workflow, dict):
         raise ValueError("a workflow must be a YAML mapping")
@@ -23,7 +33,9 @@ def parse_workflow(path: str | Path) -> dict:
         raise ValueError("steps must be a list")
     for index, reference in enumerate(steps, start=1):
         if not isinstance(reference, str) or not re.fullmatch(r"\$[^\s$]+", reference):
-            raise ValueError(f"steps entry {index} must be a $name reference, got {reference!r}")
+            if isinstance(reference, str) and re.fullmatch(r"[\w-]+", reference):
+                raise ValueError(f"steps entry {index} must use ${reference}")
+            raise ValueError(f"steps entry {index} must be a $name reference")
 
     return workflow
 
@@ -36,7 +48,7 @@ def main() -> None:
     try:
         workflow = parse_workflow(arguments.workflow_file)
         output = json.dumps(workflow)
-    except (OSError, TypeError, ValueError, yaml.YAMLError) as error:
+    except (OSError, TypeError, ValueError) as error:
         parser.exit(1, f"{arguments.workflow_file}: {error}\n")
 
     print(output)

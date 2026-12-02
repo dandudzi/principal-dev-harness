@@ -1,17 +1,17 @@
 from dataclasses import replace
-from uuid import uuid4
 
 from command_line_input import Step as CommandLineInputStep
 from database import save_run_settings
-from workflow_step import RunContext
+from workflow_step import RunContext, StepError
 
 
 class Step(CommandLineInputStep):
-    creates_run = True
+    saves_run_settings = True
 
     def run(self, context: RunContext, config: dict[str, object]) -> RunContext:
-        if context.run_id is not None:
-            raise ValueError("run settings have already been saved")
+        run_id = context.run_id
+        if run_id is None:
+            raise StepError("missing_run_id")
 
         collected = super().run(context, config)
         resolved = collected.settings.copy()
@@ -21,10 +21,13 @@ class Step(CommandLineInputStep):
             try:
                 resolved[name] = template.format_map(collected.settings)
             except KeyError as error:
-                raise ValueError(f"{name} references an unset setting: {error.args[0]}") from error
+                raise StepError("unresolved_setting", name, reference=error.args[0]) from error
             except (AttributeError, IndexError, ValueError) as error:
-                raise ValueError(f"{name} has an invalid settings template: {error}") from error
+                raise StepError("invalid_template", name) from error
 
-        run_id = str(uuid4())
         save_run_settings(run_id, resolved)
-        return replace(collected, run_id=run_id, settings=resolved)
+        if collected.observation is not None:
+            collected.observation.record_output(
+                "run_settings", {"record_type": "run_settings", "id": run_id}
+            )
+        return replace(collected, settings=resolved)

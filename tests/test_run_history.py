@@ -1,0 +1,221 @@
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+class RunHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        project = Path(__file__).resolve().parents[1]
+        shutil.copytree(project / "scripts", self.root / "scripts")
+        shutil.copy2(project / "harness", self.root / "harness")
+        python = self.root / ".venv" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+        python.chmod(0o755)
+        self.database_path = self.root / "db.sqlite3"
+        self.setup_command = [sys.executable, "scripts/setup.py"]
+        self.history_command = ["./harness", "history"]
+
+    def apply_current_migrations(self):
+        subprocess.run(self.setup_command, cwd=self.root, check=True)
+
+    def apply_version_two_migrations(self):
+        with closing(sqlite3.connect(self.database_path, autocommit=True)) as database:
+            for version in (1, 2):
+                migration = self.root / "scripts" / "migrations" / f"{version:04d}_migration.sql"
+                database.executescript(migration.read_text(encoding="utf-8"))
+            database.execute("PRAGMA user_version = 2")
+
+    def run_history(self, run_id):
+        return subprocess.run(
+            [*self.history_command, run_id],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_history_shows_run_and_step_observations_in_execution_order(self):
+        self.apply_current_migrations()
+        with closing(sqlite3.connect(self.database_path, autocommit=True)) as database:
+            first_step = database.execute(
+                "INSERT INTO step (name, config_path) VALUES ('collect', 'workflow.yml')"
+            )
+            second_step = database.execute(
+                "INSERT INTO step (name, config_path) VALUES ('publish', 'workflow.yml')"
+            )
+            database.execute(
+                """
+                INSERT INTO workflow_run
+                (run_id, config_path, config_hash, step_count, started_at, finished_at, status)
+                VALUES ('run-42', 'workflow.yml', 'config-hash-42', 2,
+                        '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', 'succeeded')
+                """
+            )
+            database.execute(
+                """
+                INSERT INTO worklog
+                (run_id, step_id, status, changed_at, step_index, step_version, config_hash)
+                VALUES ('run-42', ?, 'running', '2026-01-01T00:00:00Z', 1, '1', 'config-hash-42')
+                """,
+                (first_step.lastrowid,),
+            )
+            database.execute(
+                """
+                INSERT INTO worklog
+                (run_id, step_id, previous_status, status, changed_at, step_index, step_version,
+                 config_hash, duration_ns, inputs, outputs)
+                VALUES ('run-42', ?, 'running', 'succeeded', '2026-01-01T00:00:02Z', 1, '1',
+                        'config-hash-42', 2000000000, '{\"source\": \"brief.md\"}',
+                        '{\"summary\": \"summary.md\"}')
+                """,
+                (first_step.lastrowid,),
+            )
+            database.execute(
+                """
+                INSERT INTO worklog
+                (run_id, step_id, status, changed_at, step_index, step_version, config_hash)
+                VALUES ('run-42', ?, 'running', '2026-01-01T00:00:03Z', 2, '3', 'config-hash-42')
+                """,
+                (second_step.lastrowid,),
+            )
+            database.execute(
+                """
+                INSERT INTO worklog
+                (run_id, step_id, previous_status, status, changed_at, step_index, step_version,
+                 config_hash, duration_ns, inputs, outputs)
+                VALUES ('run-42', ?, 'running', 'succeeded', '2026-01-01T00:00:05Z', 2, '3',
+                        'config-hash-42', 2000000000, '{\"channel\": \"docs\"}',
+                        '{\"url\": \"https://example.test/result\"}')
+                """,
+                (second_step.lastrowid,),
+            )
+
+        result = self.run_history("run-42")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("run-42", result.stdout)
+        self.assertIn("succeeded", result.stdout.lower())
+        self.assertIn("config-hash-42", result.stdout)
+        self.assertIn("collect", result.stdout)
+        self.assertIn("publish", result.stdout)
+        self.assertLess(result.stdout.index("collect"), result.stdout.index("publish"))
+        for value in (
+            "1",
+            "2",
+            "3",
+            "2.000 s",
+            "brief.md",
+            "summary.md",
+            "docs",
+            "https://example.test/result",
+        ):
+            self.assertIn(value, result.stdout)
+
+    def test_history_identifies_a_settings_only_run_in_a_version_two_database(self):
+        self.apply_version_two_migrations()
+        with closing(sqlite3.connect(self.database_path, autocommit=True)) as database:
+            database.execute(
+                """
+                INSERT INTO run_settings (run_id, settings)
+                VALUES ('settings-only', '{\"work-name\": \"review\", \"issue-key\": \"ABC-123\"}')
+                """
+            )
+
+        result = self.run_history("settings-only")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("settings-only", result.stdout)
+        self.assertIn("settings-only run", result.stdout)
+        self.assertIn("settings_saved", result.stdout)
+        self.assertIn("Settings: saved", result.stdout)
+        self.assertNotIn("work-name", result.stdout)
+        self.assertNotIn("review", result.stdout)
+        self.assertNotIn("issue-key", result.stdout)
+        self.assertNotIn("ABC-123", result.stdout)
+
+    def test_history_reports_last_recorded_status_for_an_abrupt_run(self):
+        self.apply_current_migrations()
+        with closing(sqlite3.connect(self.database_path, autocommit=True)) as database:
+            step = database.execute(
+                "INSERT INTO step (name, config_path) VALUES ('long-step', 'workflow.yml')"
+            )
+            database.execute(
+                """
+                INSERT INTO workflow_run
+                (run_id, config_path, config_hash, step_count, started_at, status)
+                VALUES ('abrupt-run', 'workflow.yml', 'abrupt-hash', 1,
+                        '2026-01-01T00:00:00Z', 'running')
+                """
+            )
+            database.execute(
+                """
+                INSERT INTO worklog
+                (run_id, step_id, status, changed_at, step_index, step_version, config_hash)
+                VALUES ('abrupt-run', ?, 'running', '2026-01-01T00:00:00Z', 1, '1', 'abrupt-hash')
+                """,
+                (step.lastrowid,),
+            )
+
+        result = self.run_history("abrupt-run")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("abrupt-run", result.stdout)
+        self.assertIn("long-step", result.stdout)
+        self.assertIn("running", result.stdout.lower())
+
+    def test_history_reports_unknown_run_and_keeps_a_missing_database_absent(self):
+        self.apply_current_migrations()
+
+        unknown = self.run_history("not-a-run")
+
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn("not-a-run", unknown.stderr)
+        self.assertIn("unknown", unknown.stderr.lower())
+
+        self.database_path.unlink()
+        missing = self.run_history("not-a-run")
+
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("database", missing.stderr.lower())
+        self.assertFalse(self.database_path.exists())
+
+    def test_history_reads_a_version_two_database_without_applying_migrations(self):
+        self.apply_version_two_migrations()
+        with closing(sqlite3.connect(self.database_path, autocommit=True)) as database:
+            step = database.execute(
+                "INSERT INTO step (name, config_path) VALUES ('legacy-step', 'workflow.yml')"
+            )
+            event = database.execute(
+                """
+                INSERT INTO event (type, name, payload, occurred_at)
+                VALUES ('DomainEvent', 'legacy_event', '{}', '2026-01-01T00:00:00Z')
+                """
+            )
+            database.execute(
+                """
+                INSERT INTO worklog (run_id, step_id, origin_id, status, changed_at)
+                VALUES ('legacy-run', ?, ?, 'succeeded', '2026-01-01T00:00:00Z')
+                """,
+                (step.lastrowid, event.lastrowid),
+            )
+
+        result = self.run_history("legacy-run")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("legacy-run", result.stdout)
+        self.assertIn("legacy-step", result.stdout)
+        self.assertIn("succeeded", result.stdout.lower())
+        with closing(sqlite3.connect(self.database_path)) as database:
+            version = database.execute("PRAGMA user_version").fetchone()
+            workflow_run = database.execute(
+                "SELECT name FROM sqlite_schema WHERE name = 'workflow_run'"
+            ).fetchone()
+        self.assertEqual(version, (2,))
+        self.assertIsNone(workflow_run)

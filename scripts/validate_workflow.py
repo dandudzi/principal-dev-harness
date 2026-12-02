@@ -1,14 +1,13 @@
 import argparse
+import hashlib
 import inspect
 import sys
 from dataclasses import dataclass
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
-import yaml
-
-from parse_workflow import parse_workflow
-from workflow_step import RunContext, WorkflowStep
+from parse_workflow import parse_workflow_document
+from workflow_step import RunContext, StepError, WorkflowStep
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -21,13 +20,27 @@ class ConfiguredStep:
     script: WorkflowStep
 
 
+@dataclass(frozen=True)
+class ValidatedWorkflow:
+    config_path: Path
+    config_hash: str
+    context: RunContext
+    steps: list[ConfiguredStep]
+
+
+class StepConfigurationError(ValueError):
+    pass
+
+
 def script_path(config: dict[str, object]) -> Path:
     value = config.get("script_path")
     if not isinstance(value, str) or not value.strip() or Path(value).is_absolute():
-        raise ValueError("script_path must be a Python file path relative to the repository root")
+        raise StepConfigurationError(
+            "script_path must be a Python file path relative to the repository root"
+        )
     path = (PROJECT_ROOT / value).resolve()
     if not path.is_relative_to(PROJECT_ROOT) or path.suffix != ".py" or not path.is_file():
-        raise ValueError(f"script_path does not point to a Python file in the repository: {value}")
+        raise StepConfigurationError("script_path does not point to a Python file in the repository")
     return path
 
 
@@ -35,7 +48,7 @@ def load_step(path: Path) -> WorkflowStep:
     module_name = f"_workflow_step_{path.stem}_{abs(hash(path))}"
     spec = spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
-        raise ValueError(f"cannot load script {path}")
+        raise StepConfigurationError("cannot load script")
     module = module_from_spec(spec)
     sys.modules[module_name] = module
     try:
@@ -46,31 +59,38 @@ def load_step(path: Path) -> WorkflowStep:
 
     step_type = getattr(module, "Step", None)
     if not isinstance(step_type, type) or not issubclass(step_type, WorkflowStep):
-        raise ValueError("script must export a concrete Step subclass of WorkflowStep")
+        raise StepConfigurationError("script must export a concrete Step subclass of WorkflowStep")
     try:
         step = step_type()
     except TypeError as error:
-        raise ValueError(f"Step must be a concrete class that takes no arguments: {error}") from error
+        raise StepConfigurationError("Step must be a concrete class that takes no arguments") from error
 
     for method_name in ("validate", "run"):
         method = getattr(step, method_name)
         try:
             inspect.signature(method).bind(None, None)
         except (TypeError, ValueError) as error:
-            raise ValueError(f"Step.{method_name} must accept context and config") from error
+            raise StepConfigurationError(f"Step.{method_name} must accept context and config") from error
         if (
             inspect.iscoroutinefunction(method)
             or inspect.isasyncgenfunction(method)
             or inspect.isgeneratorfunction(method)
         ):
-            raise ValueError(f"Step.{method_name} must be a regular function")
+            raise StepConfigurationError(f"Step.{method_name} must be a regular function")
     return step
 
 
 def validate_workflow(
     path: Path, cli_inputs: dict[str, str]
 ) -> tuple[RunContext, list[ConfiguredStep]]:
-    workflow = parse_workflow(path)
+    validated = prepare_workflow(path, cli_inputs)
+    return validated.context, validated.steps
+
+
+def prepare_workflow(path: Path, cli_inputs: dict[str, str]) -> ValidatedWorkflow:
+    config_path = path.resolve()
+    contents = config_path.read_bytes()
+    workflow = parse_workflow_document(contents)
     context = RunContext(cli_inputs=cli_inputs, setting_definitions=workflow["settings"])
     steps = []
     input_names = set()
@@ -88,14 +108,23 @@ def validate_workflow(
         try:
             step = load_step(script_path(config))
             step.validate(context, config)
-        except (Exception, SystemExit) as error:
+        except StepError as error:
+            _, reason = StepError.diagnostic(error, context.setting_definitions)
+            raise ValueError(f"step {name}: {reason or 'script could not be validated'}") from error
+        except StepConfigurationError as error:
             raise ValueError(f"step {name}: {error}") from error
+        except ModuleNotFoundError as error:
+            parts = (error.name or "").split(".")
+            dependency = error.name if all(part.isidentifier() for part in parts) else "unknown"
+            raise ValueError(f"step {name}: missing script dependency {dependency}") from error
+        except (Exception, SystemExit) as error:
+            raise ValueError(f"step {name}: script could not be loaded or validated") from error
 
         if step_type == "command_line_input":
             names = config.get("input")
             if isinstance(names, list):
                 input_names.update(name for name in names if isinstance(name, str))
-        if step.creates_run:
+        if step.saves_run_settings or step.creates_run:
             if settings_step is not None:
                 raise ValueError(f"step {name}: run settings are already configured in step {settings_step}")
             settings_step = name
@@ -104,7 +133,7 @@ def validate_workflow(
     unknown = cli_inputs.keys() - input_names
     if unknown:
         raise ValueError(f"unknown settings: {', '.join(sorted(unknown))}")
-    return context, steps
+    return ValidatedWorkflow(config_path, hashlib.sha256(contents).hexdigest(), context, steps)
 
 
 def parse_setting(argument: str) -> tuple[str, str]:
@@ -131,7 +160,7 @@ def main() -> None:
     arguments = parser.parse_args()
     try:
         validate_workflow(arguments.workflow_file, dict(arguments.set))
-    except (OSError, ValueError, yaml.YAMLError) as error:
+    except (OSError, ValueError) as error:
         parser.exit(1, f"{arguments.workflow_file}: {error}\n")
 
 
