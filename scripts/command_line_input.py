@@ -4,6 +4,22 @@ from dataclasses import replace
 from workflow_step import RunContext, StepError, WorkflowStep
 
 
+def resolve_setting(name: str, template: str, settings: dict[str, str]) -> str:
+    try:
+        return template.format_map(settings)
+    except KeyError as error:
+        raise StepError("unresolved_setting", name, reference=error.args[0]) from error
+    except (AttributeError, IndexError, ValueError) as error:
+        raise StepError("invalid_template", name) from error
+
+
+def record_saved_settings(context: RunContext, run_id: str) -> None:
+    if context.observation is not None:
+        context.observation.record_output(
+            "run_settings", {"record_type": "run_settings", "id": run_id}
+        )
+
+
 def validated_input_types(context: RunContext, config: dict[str, object]) -> dict[str, str]:
     names = config.get("input")
     if not isinstance(names, list) or not all(isinstance(name, str) and name.strip() for name in names):
@@ -55,3 +71,31 @@ class Step(WorkflowStep):
             context.observation.record_input("provided_fields", provided)
             context.observation.record_output("collected_fields", provided)
         return replace(context, settings=settings)
+
+
+class BuiltInStep(Step):
+    saves_run_settings = True
+
+    def __init__(self) -> None:
+        self.templates: dict[str, str] = {}
+        self.require_directory = False
+
+    def run(self, context: RunContext, config: dict[str, object]) -> RunContext:
+        if context.run_id is None:
+            raise StepError("missing_run_id")
+        collected = super().run(context, config)
+        settings = collected.settings.copy()
+        for name, template in self.templates.items():
+            try:
+                settings[name] = resolve_setting(name, template, settings)
+            except StepError as error:
+                if error.reason != "unresolved_setting" or (name == "dir" and self.require_directory):
+                    raise
+                settings.pop(name, None)
+
+        if self.require_directory:
+            directory = settings.get("dir", "")
+            if not directory.strip() or "\0" in directory:
+                raise StepError("invalid_template", "dir")
+        record_saved_settings(collected, context.run_id)
+        return replace(collected, settings=settings)

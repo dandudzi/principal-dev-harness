@@ -423,19 +423,27 @@ steps: [$stop]
         python.chmod(0o755)
         (self.root / "examples").mkdir()
         shutil.copy2(PROJECT / "examples" / "workflow.yml", self.root / "examples" / "workflow.yml")
+        shutil.copy2(
+            PROJECT / "examples" / "problem_definition.md.template",
+            self.root / "examples" / "problem_definition.md.template",
+        )
 
         result = subprocess.run(
             ["./harness", "--set", "work-name=launcher"],
             cwd=self.root, input="", capture_output=True, text=True,
         )
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 130, result.stderr)
         self.assertEqual(
             self.rows()[result.stdout.strip()], {"work-name": "launcher", "dir": "./.plans/launcher"}
         )
         self.assertTrue(UUID(result.stdout.strip()))
-        self.assertIn("[1/1] work_settings started", result.stderr)
-        self.assertIn("Workflow complete.", result.stderr)
+        self.assertIn("[1/2] work_settings started", result.stderr)
+        self.assertIn("[2/2] articulate_problem interrupted", result.stderr)
+        self.assertIn("terminal_required", result.stderr)
+        self.assertEqual(
+            self.database_rows("SELECT completed_steps FROM workflow_run_state"), [(1,)]
+        )
 
     def test_start_write_failure_prevents_the_step_from_running(self):
         initial = self.run_workflow("settings: {}\nsteps: []\n")
@@ -599,6 +607,27 @@ steps: [$title_input, $author_input, $probe]
 
 
 class WorkSettingsTests(WorkflowTestCase):
+    def test_run_settings_are_saved_with_the_successful_step_outcome(self):
+        self.write_workflow(WORK_SETTINGS + "steps: [$work_settings]\n")
+
+        result = self.run_script("--set", "work-name=review")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run_id = result.stdout.strip()
+        self.assertEqual(self.rows()[run_id], {"work-name": "review", "dir": "./.plans/review"})
+        self.assertEqual(
+            self.database_rows(
+                "SELECT status FROM worklog WHERE run_id = ? AND origin_id IS NULL", (run_id,)
+            ),
+            [("running",), ("succeeded",)],
+        )
+        self.assertEqual(
+            self.database_rows(
+                "SELECT completed_steps FROM workflow_run_state WHERE run_id = ?", (run_id,)
+            ),
+            [(1,)],
+        )
+
     def test_saves_one_row_per_run_with_resolved_and_optional_values(self):
         self.write_workflow(WORK_SETTINGS + "steps: [$work_settings]\n")
         first = self.run_script("--set", "work-name=review", "--set", "issue-key=ABC-123")

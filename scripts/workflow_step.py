@@ -1,6 +1,9 @@
 import json
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from database import AgentSession, load_step_session, save_step_session
 
 
 class StepError(ValueError):
@@ -19,6 +22,14 @@ class StepError(ValueError):
         "invalid_observation_field": ("invalid_observation", "An observation needs a field name."),
         "invalid_observation_value": ("invalid_observation", "An observation must use JSON values."),
         "invalid_observation_reference": ("invalid_observation", "An observation reference needs a record type and ID."),
+        "invalid_interactive_harness": ("invalid_interactive_harness", "harness must be codex"),
+        "invalid_interactive_agent": ("invalid_interactive_agent", "agent must be default"),
+        "invalid_interactive_prompt": ("invalid_interactive_prompt", "initial_prompt must be a nonempty string"),
+        "invalid_interactive_output": ("invalid_interactive_output", "output must declare one or more valid files"),
+        "interactive_template_missing": ("interactive_template_missing", "template does not name an existing file"),
+        "invalid_run_directory": ("invalid_run_directory", "dir must be a valid run directory"),
+        "interactive_output_outside_run_directory": ("interactive_output_outside_run_directory", "output must remain in the run directory"),
+        "terminal_required": ("terminal_required", "a foreground terminal is required"),
     }
 
     def __init__(self, reason: str, field: str | None = None, *, reference: str | None = None):
@@ -74,22 +85,53 @@ class StepObservation:
 
 
 @dataclass(frozen=True)
+class StepAgentSession:
+    """Access the saved agent session for one run and step position."""
+
+    run_id: str
+    step_index: int
+
+    def load(self) -> AgentSession | None:
+        return load_step_session(self.run_id, self.step_index)
+
+    def save(self, provider: str, session_id: str) -> None:
+        save_step_session(self.run_id, self.step_index, provider, session_id)
+
+
+@dataclass(frozen=True)
 class RunContext:
     cli_inputs: dict[str, str]
     setting_definitions: dict[str, object]
     settings: dict[str, str] = field(default_factory=dict)
     run_id: str | None = None
     observation: StepObservation | None = None
+    step_index: int | None = None
+    agent_session: StepAgentSession | None = None
+    # The workflow loader sets this for built-in steps that need to resolve
+    # files declared next to the YAML document.  It remains optional for old
+    # external step scripts.
+    workflow_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class InteractiveHandoff:
+    """A step result that yields the terminal to an external harness.
+
+    The runner records the attempt and handoff before transferring the terminal.
+    """
+
+    context: RunContext
 
 
 class WorkflowStep(ABC):
     creates_run = False
     saves_run_settings = False
+    yields_terminal = False
 
     @abstractmethod
     def validate(self, context: RunContext, config: dict[str, object]) -> None:
         """Check configuration and inputs before the workflow runs."""
 
     @abstractmethod
-    def run(self, context: RunContext, config: dict[str, object]) -> RunContext:
-        """Run the step and return the context for the next step."""
+    def run(self, context: RunContext, config: dict[str, object]) -> RunContext | InteractiveHandoff:
+        """Run the step or yield it to the terminal launcher."""

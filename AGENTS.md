@@ -8,9 +8,13 @@ Follow the [architecture rules](RULES.md).
 
 ## Run the workflow
 
-After you set up the virtual environment below, run `./harness` from the repository root. The example workflow prompts for a work name and an optional issue key, then saves them in SQLite. Enable the two interactive steps when their scripts are ready.
+After you set up the virtual environment and sign in to the Codex CLI, run `./harness` from the repository root. The example prompts for a work name and an optional issue key, then opens Codex in the same terminal. Work with Codex to write `problem_definition.md` under the run's `dir`. Exit Codex when the document is ready. The workflow continues automatically after a successful exit and a check of the document.
 
-The terminal shows the run ID, the current step, and its elapsed time. Run `./harness history <run-id>` to read the saved run and step history.
+The terminal shows the run ID, the current step, and its elapsed time. If Codex exits before it produces the document, the workflow pauses and prints the resume command. Run `./harness history <run-id>` to read the saved run and step history.
+
+Run `./harness resume <run-id>` to recover an unfinished run from the same checkout. Use the original workflow YAML and work files. Resume loads saved settings from SQLite, skips successful steps, and uses the existing files under `dir`. If an interactive result was saved, resume applies it. If the run is already active, the command exits immediately.
+
+When you start a run, use `--set` for run settings or file paths. Supply credentials through the source the step normally uses.
 
 ## Run tests
 

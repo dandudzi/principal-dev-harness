@@ -45,13 +45,17 @@ def main() -> None:
         print(f"Finished: {_format_value(run['finished_at'])}")
     if history.settings_saved:
         print("Settings: saved")
+    if history.handoff is not None:
+        print(f"Interactive handoff: {history.handoff.phase}")
     for step in history.steps:
         position = _format_value(step['step_index'])
         version = _format_value(step['step_version'])
         duration = _format_duration(step["duration_ns"])
+        attempt = step.get("attempt")
+        attempt_text = f" attempt {attempt}" if attempt is not None else ""
         print(
             f"[{position}] {step['step_name']} version {version}: {step['status']} "
-            f"({duration})"
+            f"({duration}{attempt_text})"
         )
         if step['inputs'] is not None:
             print(f"  inputs: {json.dumps(step['inputs'], sort_keys=True)}")

@@ -108,7 +108,7 @@ class MigrationTests(unittest.TestCase):
                 """
             ).fetchall()
 
-        self.assertEqual(version, (3,))
+        self.assertEqual(version, (5,))
         self.assertEqual(settings, [("legacy-run", '{"work": "review"}')])
         self.assertEqual(steps, [("review", "4", "old-hash")])
         self.assertEqual(
@@ -134,8 +134,9 @@ class MigrationTests(unittest.TestCase):
             database.execute(
                 """
                 INSERT INTO worklog
-                (run_id, step_id, origin_id, status, changed_at, step_index, step_version, config_hash)
-                VALUES ('run-1', ?, NULL, 'running', '2026-01-01T00:00:00Z', 1, '1', 'hash-1')
+                (run_id, step_id, origin_id, status, changed_at, step_index, step_version, config_hash,
+                 attempt)
+                VALUES ('run-1', ?, NULL, 'running', '2026-01-01T00:00:00Z', 1, '1', 'hash-1', 1)
                 """,
                 (step.lastrowid,),
             )
@@ -143,9 +144,9 @@ class MigrationTests(unittest.TestCase):
                 """
                 INSERT INTO worklog
                 (run_id, step_id, origin_id, previous_status, status, changed_at, step_index,
-                 step_version, config_hash, duration_ns, error_category)
+                 step_version, config_hash, duration_ns, error_category, attempt)
                 VALUES ('run-1', ?, NULL, 'running', 'interrupted', '2026-01-01T00:00:01Z', 1,
-                        '1', 'hash-1', 42, 'interrupted')
+                        '1', 'hash-1', 42, 'interrupted', 1)
                 """,
                 (step.lastrowid,),
             )
@@ -159,7 +160,109 @@ class MigrationTests(unittest.TestCase):
             [(None, None, "running", None), (None, "running", "interrupted", 42)],
         )
 
-    def test_migration_rejects_duplicate_runner_start_or_terminal_outcome(self):
+    def test_migration_from_version_three_preserves_runs_and_backfills_runner_attempts(self):
+        database_path = self.migrate_to_version_two()
+        with closing(sqlite3.connect(database_path, autocommit=True)) as database:
+            migration = self.migrations / "0003_migration.sql"
+            database.executescript(migration.read_text(encoding="utf-8"))
+            database.execute("PRAGMA user_version = 3")
+            step = database.execute(
+                "INSERT INTO step (name, config_path) VALUES ('review', 'workflow.yml')"
+            )
+            database.execute(
+                """
+                INSERT INTO workflow_run
+                (run_id, config_path, config_hash, step_count, started_at, status)
+                VALUES ('run-1', 'workflow.yml', 'hash-1', 1, '2026-01-01T00:00:00Z', 'running')
+                """
+            )
+            database.execute(
+                """
+                INSERT INTO worklog
+                (run_id, step_id, status, changed_at, step_index, step_version, config_hash)
+                VALUES ('run-1', ?, 'running', '2026-01-01T00:00:00Z', 1, '1', 'hash-1')
+                """,
+                (step.lastrowid,),
+            )
+
+        subprocess.run(self.command, cwd=self.root, check=True)
+
+        with closing(sqlite3.connect(database_path)) as database:
+            version = database.execute("PRAGMA user_version").fetchone()
+            runs = database.execute("SELECT run_id, status FROM workflow_run").fetchall()
+            attempts = database.execute(
+                "SELECT attempt FROM worklog WHERE origin_id IS NULL"
+            ).fetchall()
+
+        self.assertEqual(version, (5,))
+        self.assertEqual(runs, [("run-1", "running")])
+        self.assertEqual(attempts, [(1,)])
+
+    def test_migration_from_version_four_preserves_attempts_and_adds_one_handoff_per_run(self):
+        database_path = self.migrate_to_version_two()
+        with closing(sqlite3.connect(database_path, autocommit=True)) as database:
+            for version in (3, 4):
+                migration = self.migrations / f"{version:04d}_migration.sql"
+                database.executescript(migration.read_text(encoding="utf-8"))
+            database.execute("PRAGMA user_version = 4")
+            step = database.execute(
+                "INSERT INTO step (name, config_path) VALUES ('review', 'workflow.yml')"
+            )
+            database.execute(
+                """
+                INSERT INTO workflow_run
+                (run_id, config_path, config_hash, step_count, started_at, status)
+                VALUES ('v4-run', 'workflow.yml', 'hash', 1, '2026-01-01T00:00:00Z', 'running')
+                """
+            )
+            database.execute(
+                """
+                INSERT INTO workflow_run_state
+                (run_id, checkout_path, working_directory, cli_settings, completed_steps)
+                VALUES ('v4-run', '/checkout', '/checkout', '{}', 0)
+                """
+            )
+            database.execute(
+                """
+                INSERT INTO worklog
+                (run_id, step_id, status, changed_at, step_index, step_version, config_hash, attempt)
+                VALUES ('v4-run', ?, 'running', '2026-01-01T00:00:00Z', 1, '1', 'hash', 1)
+                """,
+                (step.lastrowid,),
+            )
+
+        subprocess.run(self.command, cwd=self.root, check=True)
+        history = subprocess.run(
+            [sys.executable, "scripts/run_history.py", "v4-run"],
+            cwd=self.root, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("review version 1: running", history.stdout)
+
+        with closing(sqlite3.connect(database_path, autocommit=True)) as database:
+            version = database.execute("PRAGMA user_version").fetchone()
+            preserved = database.execute(
+                "SELECT run_id, step_index, attempt, status FROM worklog"
+            ).fetchall()
+            database.execute(
+                """
+                INSERT INTO workflow_interactive_handoff
+                (run_id, step_index, attempt, launch_id, phase)
+                VALUES ('v4-run', 1, 1, 'launch-1', 'ready')
+                """
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                database.execute(
+                    """
+                    INSERT INTO workflow_interactive_handoff
+                    (run_id, step_index, attempt, launch_id, phase)
+                    VALUES ('v4-run', 1, 1, 'launch-2', 'ready')
+                    """
+                )
+
+        self.assertEqual(version, (5,))
+        self.assertEqual(preserved, [("v4-run", 1, 1, "running")])
+
+    def test_migration_rejects_duplicate_runner_start_or_terminal_outcome_per_attempt(self):
         database_path = self.migrate_to_version_two()
         subprocess.run(self.command, cwd=self.root, check=True)
 
@@ -169,32 +272,40 @@ class MigrationTests(unittest.TestCase):
             )
             database.execute(
                 """
-                INSERT INTO worklog (run_id, step_id, status, changed_at, step_index)
-                VALUES ('run-1', ?, 'running', '2026-01-01T00:00:00Z', 1)
+                INSERT INTO worklog (run_id, step_id, status, changed_at, step_index, attempt)
+                VALUES ('run-1', ?, 'running', '2026-01-01T00:00:00Z', 1, 1)
                 """,
                 (step.lastrowid,),
             )
             with self.assertRaises(sqlite3.IntegrityError):
                 database.execute(
                     """
-                    INSERT INTO worklog (run_id, step_id, status, changed_at, step_index)
-                    VALUES ('run-1', ?, 'running', '2026-01-01T00:00:01Z', 1)
+                    INSERT INTO worklog (run_id, step_id, status, changed_at, step_index, attempt)
+                    VALUES ('run-1', ?, 'running', '2026-01-01T00:00:01Z', 1, 1)
                     """,
                     (step.lastrowid,),
                 )
 
             database.execute(
                 """
-                INSERT INTO worklog (run_id, step_id, previous_status, status, changed_at, step_index)
-                VALUES ('run-1', ?, 'running', 'succeeded', '2026-01-01T00:00:02Z', 1)
+                INSERT INTO worklog (run_id, step_id, previous_status, status, changed_at, step_index, attempt)
+                VALUES ('run-1', ?, 'running', 'succeeded', '2026-01-01T00:00:02Z', 1, 1)
                 """,
                 (step.lastrowid,),
             )
             with self.assertRaises(sqlite3.IntegrityError):
                 database.execute(
                     """
-                    INSERT INTO worklog (run_id, step_id, previous_status, status, changed_at, step_index)
-                    VALUES ('run-1', ?, 'running', 'failed', '2026-01-01T00:00:03Z', 1)
+                    INSERT INTO worklog (run_id, step_id, previous_status, status, changed_at, step_index, attempt)
+                    VALUES ('run-1', ?, 'running', 'failed', '2026-01-01T00:00:03Z', 1, 1)
                     """,
                     (step.lastrowid,),
                 )
+
+            database.execute(
+                """
+                INSERT INTO worklog (run_id, step_id, status, changed_at, step_index, attempt)
+                VALUES ('run-1', ?, 'running', '2026-01-01T00:00:04Z', 1, 2)
+                """,
+                (step.lastrowid,),
+            )

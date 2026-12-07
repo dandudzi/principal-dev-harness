@@ -7,7 +7,6 @@ settings:
 
 work_settings:
   type: command_line_input
-  script_path: scripts/work_settings.py
   input:
     - work-name
     - issue-key
@@ -16,7 +15,7 @@ articulate_problem:
   type: interactive
   agent: default
   harness: codex
-  initial_prompt: "Work with user to create well structure problem that will be solved in next steps."
+  initial_prompt: "Work with user to create well structure problem definition that will be solved in next steps. You are not supposed to start resolving problem or finding soluition for it. Your job is to create well defined problem definition that will be used by other agents."
   output:
     - file:
         name: problem_definition.md
@@ -36,6 +35,6 @@ problem_definition:
 
 steps:
   - $work_settings
-  # Enable these steps when their scripts are ready.
-  # - $articulate_problem
+  - $articulate_problem
+  # Reserved for the later problem definition step.
   # - $problem_definition

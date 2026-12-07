@@ -9,6 +9,9 @@ from typing import Any
 DATABASE_PATH = Path(__file__).resolve().parents[1] / "db.sqlite3"
 MIGRATIONS_PATH = Path(__file__).resolve().parent / "migrations"
 TERMINAL_STEP_STATUSES = frozenset(("succeeded", "failed", "interrupted"))
+PRIVATE_HISTORY_FIELDS = frozenset(
+    ("credential", "credentials", "password", "secret", "session", "session_id", "token")
+)
 
 
 @dataclass(frozen=True)
@@ -20,10 +23,52 @@ class StepExecution:
     step_index: int
     step_version: str
     config_hash: str
+    attempt: int
+
+
+@dataclass(frozen=True)
+class InteractiveHandoffState:
+    """The saved state of one interactive workflow step attempt."""
+
+    execution: StepExecution
+    launch_id: str
+    phase: str
+    exit_event_id: int | None
+    duration_ns: int | None
+    exit_code: int | None
+    launch_error: str | None
 
 
 class RunOutcomeWriteError(sqlite3.Error):
     """The atomic final workflow-run update could not be saved."""
+
+
+class ResumeStateUnavailable(ValueError):
+    """A known run does not contain enough state to resume safely."""
+
+
+@dataclass(frozen=True)
+class ResumeState:
+    """The durable state needed to continue one workflow run locally."""
+
+    run_id: str
+    config_path: str
+    config_hash: str
+    checkout_path: str
+    working_directory: str
+    cli_settings: dict[str, str]
+    completed_steps: int
+    step_count: int
+    status: str
+    settings: dict[str, str] | None
+
+
+@dataclass(frozen=True)
+class AgentSession:
+    """A safe reference to an external agent harness session."""
+
+    provider: str
+    session_id: str
 
 
 @dataclass(frozen=True)
@@ -34,6 +79,25 @@ class RunHistory:
     settings_saved: bool
     steps: tuple[dict[str, Any], ...]
     legacy_settings_only: bool
+    handoff: InteractiveHandoffState | None = None
+
+
+def _history_observation(value: str | None) -> dict[str, Any] | None:
+    if not value:
+        return None
+
+    def redact(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {
+                key: redact(nested)
+                for key, nested in item.items()
+                if key.casefold() not in PRIVATE_HISTORY_FIELDS
+            }
+        if isinstance(item, list):
+            return [redact(nested) for nested in item]
+        return item
+
+    return redact(json.loads(value))
 
 
 def apply_migrations() -> None:
@@ -53,14 +117,6 @@ def apply_migrations() -> None:
                 error.add_note(f"Migration failed: {migration.name}")
                 raise
             database.execute(f"PRAGMA user_version = {version}")
-
-
-def save_run_settings(run_id: str, settings: dict[str, str]) -> None:
-    with _write_transaction() as database:
-        database.execute(
-            "INSERT INTO run_settings (run_id, settings) VALUES (?, ?)",
-            (run_id, json.dumps(settings)),
-        )
 
 
 def _validate_nonempty_text(value: object, name: str) -> str:
@@ -84,6 +140,21 @@ def _json_object(value: object, name: str) -> str:
         raise ValueError(f"{name} must contain JSON values") from error
 
 
+def _json_string_dict(value: object, name: str) -> str:
+    if not isinstance(value, dict) or not all(
+        isinstance(key, str) and isinstance(item, str) for key, item in value.items()
+    ):
+        raise ValueError(f"{name} must be a JSON object with string values")
+    return _json_object(value, name)
+
+
+def _validate_absolute_path(value: object, name: str) -> str:
+    path = _validate_nonempty_text(value, name)
+    if not Path(path).is_absolute():
+        raise ValueError(f"{name} must be an absolute path")
+    return path
+
+
 @contextmanager
 def _write_transaction():
     """Run one short write transaction and roll it back on every error."""
@@ -105,12 +176,19 @@ def create_workflow_run(
     config_hash: str,
     step_count: int,
     started_at: str,
+    *,
+    checkout_path: str,
+    working_directory: str,
+    cli_settings: dict[str, str],
 ) -> None:
     """Persist a workflow run before the runner begins its first step."""
     _validate_nonempty_text(run_id, "run_id")
     _validate_nonempty_text(config_path, "config_path")
     _validate_nonempty_text(config_hash, "config_hash")
     _validate_nonempty_text(started_at, "started_at")
+    checkout_path = _validate_absolute_path(checkout_path, "checkout_path")
+    working_directory = _validate_absolute_path(working_directory, "working_directory")
+    cli_settings_json = _json_string_dict(cli_settings, "cli_settings")
     if not isinstance(step_count, int) or isinstance(step_count, bool) or step_count < 0:
         raise ValueError("step_count must be a nonnegative integer")
 
@@ -123,16 +201,43 @@ def create_workflow_run(
             """,
             (run_id, config_path, config_hash, step_count, started_at),
         )
+        database.execute(
+            """
+            INSERT INTO workflow_run_state
+                (run_id, checkout_path, working_directory, cli_settings, completed_steps)
+            VALUES (?, ?, ?, ?, 0)
+            """,
+            (run_id, checkout_path, working_directory, cli_settings_json),
+        )
+
+
+def _next_step_attempt(database: sqlite3.Connection, run_id: str, step_index: int) -> int:
+    (latest_attempt,) = database.execute(
+        """
+        SELECT COALESCE(MAX(attempt), 0)
+        FROM worklog
+        WHERE run_id = ? AND step_index = ? AND origin_id IS NULL
+        """,
+        (run_id, step_index),
+    ).fetchone()
+    return int(latest_attempt) + 1
 
 
 def record_step_start(
-    run_id: str, step_name: str, step_index: int, started_at: str
+    run_id: str,
+    step_name: str,
+    step_index: int,
+    started_at: str,
+    *,
+    interactive_launch_id: str | None = None,
 ) -> StepExecution:
     """Allocate a step version and save its running status atomically."""
     _validate_nonempty_text(run_id, "run_id")
     _validate_nonempty_text(step_name, "step_name")
     step_index = _validate_step_index(step_index)
     _validate_nonempty_text(started_at, "started_at")
+    if interactive_launch_id is not None:
+        _validate_nonempty_text(interactive_launch_id, "interactive_launch_id")
 
     with _write_transaction() as database:
         run = database.execute(
@@ -176,17 +281,304 @@ def record_step_start(
                 (config_path, step_version, config_hash, step_id),
             )
 
+        attempt = _next_step_attempt(database, run_id, step_index)
         database.execute(
             """
             INSERT INTO worklog
                 (run_id, step_id, origin_id, previous_status, status, changed_at,
-                 step_index, step_version, config_hash)
-            VALUES (?, ?, NULL, NULL, 'running', ?, ?, ?, ?)
+                 step_index, step_version, config_hash, attempt)
+            VALUES (?, ?, NULL, NULL, 'running', ?, ?, ?, ?, ?)
             """,
-            (run_id, step_id, started_at, step_index, step_version, config_hash),
+            (
+                run_id,
+                step_id,
+                started_at,
+                step_index,
+                step_version,
+                config_hash,
+                attempt,
+            ),
         )
+        if interactive_launch_id is not None:
+            inserted = database.execute(
+                """
+                INSERT INTO workflow_interactive_handoff
+                    (run_id, step_index, attempt, launch_id, phase)
+                SELECT state.run_id, ?, ?, ?, 'ready'
+                FROM workflow_run_state AS state
+                JOIN workflow_run AS run ON run.run_id = state.run_id
+                WHERE state.run_id = ? AND state.completed_steps = ?
+                  AND run.status = 'running' AND run.step_count >= state.completed_steps + 1
+                """,
+                (step_index, attempt, interactive_launch_id, run_id, step_index - 1),
+            ).rowcount
+            if inserted != 1:
+                raise RunOutcomeWriteError("interactive handoff does not match workflow progress")
 
-    return StepExecution(run_id, step_id, step_index, step_version, config_hash)
+    return StepExecution(
+        run_id,
+        step_id,
+        step_index,
+        step_version,
+        config_hash,
+        attempt,
+    )
+
+
+def _validate_handoff(handoff: object) -> InteractiveHandoffState:
+    if not isinstance(handoff, InteractiveHandoffState):
+        raise ValueError("handoff must be an InteractiveHandoffState")
+    if not isinstance(handoff.execution, StepExecution):
+        raise ValueError("handoff execution must be a StepExecution")
+    _validate_nonempty_text(handoff.launch_id, "handoff launch_id")
+    if handoff.phase not in {"ready", "launched", "exited"}:
+        raise ValueError("handoff phase is invalid")
+    if handoff.phase == "exited":
+        if (
+            not isinstance(handoff.exit_event_id, int)
+            or isinstance(handoff.exit_event_id, bool)
+            or handoff.exit_event_id < 1
+            or not isinstance(handoff.duration_ns, int)
+            or isinstance(handoff.duration_ns, bool)
+            or handoff.duration_ns < 0
+        ):
+            raise ValueError("exited handoff state is invalid")
+        if (handoff.exit_code is None) == (handoff.launch_error is None):
+            raise ValueError("exited handoff result is invalid")
+        if handoff.exit_code is not None and (
+            not isinstance(handoff.exit_code, int) or isinstance(handoff.exit_code, bool)
+        ):
+            raise ValueError("exited handoff result is invalid")
+        if handoff.launch_error is not None:
+            _validate_nonempty_text(handoff.launch_error, "handoff launch_error")
+    elif (
+        handoff.exit_event_id is not None
+        or handoff.duration_ns is not None
+        or handoff.exit_code is not None
+        or handoff.launch_error is not None
+    ):
+        raise ValueError("open handoff state is invalid")
+    return handoff
+
+
+def _interactive_exit_result(
+    event_type: object,
+    event_name: object,
+    payload: object,
+    execution: StepExecution,
+    launch_id: str,
+) -> tuple[int | None, str | None]:
+    if event_type != "IntegrationEvent" or event_name != "InteractiveLaunchFinished":
+        raise ValueError("interactive handoff event is invalid")
+    try:
+        event_payload = json.loads(payload)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise ValueError("interactive handoff event payload is invalid") from error
+    if not isinstance(event_payload, dict) or (
+        event_payload.get("run_id") != execution.run_id
+        or event_payload.get("step_index") != execution.step_index
+        or event_payload.get("attempt") != execution.attempt
+        or event_payload.get("launch_id") != launch_id
+    ):
+        raise ValueError("interactive handoff event payload is invalid")
+    exit_code = event_payload.get("exit_code")
+    launch_error = event_payload.get("launch_error")
+    if (exit_code is None) == (launch_error is None):
+        raise ValueError("interactive handoff event payload is invalid")
+    if exit_code is not None and (not isinstance(exit_code, int) or isinstance(exit_code, bool)):
+        raise ValueError("interactive handoff event payload is invalid")
+    if launch_error is not None:
+        _validate_nonempty_text(launch_error, "interactive handoff launch_error")
+    return exit_code, launch_error
+
+
+def _handoff_state_from_row(row: sqlite3.Row | tuple[Any, ...]) -> InteractiveHandoffState:
+    (
+        run_id,
+        step_id,
+        step_index,
+        step_version,
+        config_hash,
+        attempt,
+        launch_id,
+        phase,
+        exit_event_id,
+        duration_ns,
+        event_type,
+        event_name,
+        payload,
+    ) = row
+    exit_code: int | None = None
+    launch_error: str | None = None
+    execution = StepExecution(run_id, step_id, step_index, step_version, config_hash, attempt)
+    if phase == "exited":
+        exit_code, launch_error = _interactive_exit_result(
+            event_type, event_name, payload, execution, launch_id
+        )
+    state = InteractiveHandoffState(
+        execution,
+        launch_id,
+        phase,
+        exit_event_id,
+        duration_ns,
+        exit_code,
+        launch_error,
+    )
+    return _validate_handoff(state)
+
+
+def load_interactive_handoff(run_id: str) -> InteractiveHandoffState | None:
+    """Return the pending interactive handoff for a run without changing it."""
+    _validate_nonempty_text(run_id, "run_id")
+    if not DATABASE_PATH.exists():
+        raise FileNotFoundError("database does not exist")
+    database_uri = f"{DATABASE_PATH.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(database_uri, uri=True, autocommit=True)) as database:
+        tables = {
+            row[0]
+            for row in database.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        if "workflow_interactive_handoff" not in tables:
+            return None
+        row = database.execute(
+            """
+            SELECT handoff.run_id, start.step_id, handoff.step_index, start.step_version,
+                   start.config_hash, handoff.attempt, handoff.launch_id, handoff.phase,
+                   handoff.exit_event_id, handoff.duration_ns, event.type, event.name, event.payload
+            FROM workflow_interactive_handoff AS handoff
+            JOIN worklog AS start
+              ON start.run_id = handoff.run_id
+             AND start.step_index = handoff.step_index
+             AND start.attempt = handoff.attempt
+             AND start.origin_id IS NULL
+             AND start.status = 'running'
+            LEFT JOIN event ON event.id = handoff.exit_event_id
+            WHERE handoff.run_id = ?
+            """,
+            (run_id,),
+        ).fetchone()
+    return _handoff_state_from_row(row) if row is not None else None
+
+
+def claim_interactive_handoff(handoff: InteractiveHandoffState) -> bool:
+    """Claim one ready handoff for its terminal launcher."""
+    handoff = _validate_handoff(handoff)
+    if handoff.phase != "ready":
+        return False
+    with _write_transaction() as database:
+        claimed = database.execute(
+            """
+            UPDATE workflow_interactive_handoff AS handoff
+            SET phase = 'launched'
+            WHERE run_id = ? AND step_index = ? AND attempt = ? AND launch_id = ?
+              AND phase = 'ready'
+              AND EXISTS (
+                  SELECT 1 FROM workflow_run_state AS state
+                  JOIN workflow_run AS run ON run.run_id = state.run_id
+                  WHERE state.run_id = handoff.run_id AND run.status = 'running'
+                    AND state.completed_steps = handoff.step_index - 1
+              )
+            """,
+            (
+                handoff.execution.run_id,
+                handoff.execution.step_index,
+                handoff.execution.attempt,
+                handoff.launch_id,
+            ),
+        ).rowcount
+    return claimed == 1
+
+
+def record_interactive_exit(
+    handoff: InteractiveHandoffState,
+    *,
+    exit_code: int | None,
+    launch_error: str | None,
+    changed_at: str,
+    duration_ns: int,
+) -> bool:
+    """Save one terminal-launch result and its integration event atomically."""
+    handoff = _validate_handoff(handoff)
+    if handoff.phase not in {"ready", "launched"}:
+        return False
+    if (exit_code is None) == (launch_error is None):
+        raise ValueError("provide exactly one of exit_code or launch_error")
+    if exit_code is not None and (
+        not isinstance(exit_code, int) or isinstance(exit_code, bool)
+    ):
+        raise ValueError("exit_code must be an integer")
+    if launch_error is not None:
+        _validate_nonempty_text(launch_error, "launch_error")
+    _validate_nonempty_text(changed_at, "changed_at")
+    if not isinstance(duration_ns, int) or isinstance(duration_ns, bool) or duration_ns < 0:
+        raise ValueError("duration_ns must be a nonnegative integer")
+
+    execution = handoff.execution
+    with _write_transaction() as database:
+        current = database.execute(
+            """
+            SELECT 1
+            FROM workflow_interactive_handoff AS handoff
+            JOIN workflow_run AS run ON run.run_id = handoff.run_id AND run.status = 'running'
+            JOIN workflow_run_state AS state ON state.run_id = handoff.run_id
+            WHERE handoff.run_id = ? AND handoff.step_index = ? AND handoff.attempt = ?
+              AND handoff.launch_id = ? AND handoff.phase = 'launched'
+              AND state.completed_steps = handoff.step_index - 1
+              AND EXISTS (
+                  SELECT 1 FROM worklog AS start
+                  WHERE start.run_id = handoff.run_id
+                    AND start.step_index = handoff.step_index
+                    AND start.attempt = handoff.attempt
+                    AND start.origin_id IS NULL AND start.status = 'running'
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM worklog AS outcome
+                  WHERE outcome.run_id = handoff.run_id
+                    AND outcome.step_index = handoff.step_index
+                    AND outcome.attempt = handoff.attempt
+                    AND outcome.status IN ('succeeded', 'failed', 'interrupted')
+              )
+            """,
+            (execution.run_id, execution.step_index, execution.attempt, handoff.launch_id),
+        ).fetchone()
+        if current is None:
+            return False
+        payload = {
+            "run_id": execution.run_id,
+            "step_index": execution.step_index,
+            "attempt": execution.attempt,
+            "launch_id": handoff.launch_id,
+        }
+        if exit_code is not None:
+            payload["exit_code"] = exit_code
+        else:
+            payload["launch_error"] = launch_error
+        event = database.execute(
+            """
+            INSERT INTO event (type, name, payload, occurred_at)
+            VALUES ('IntegrationEvent', 'InteractiveLaunchFinished', ?, ?)
+            """,
+            (_json_object(payload, "interactive exit payload"), changed_at),
+        )
+        updated = database.execute(
+            """
+            UPDATE workflow_interactive_handoff
+            SET phase = 'exited', exit_event_id = ?, duration_ns = ?
+            WHERE run_id = ? AND step_index = ? AND attempt = ? AND launch_id = ?
+              AND phase = 'launched'
+            """,
+            (
+                event.lastrowid,
+                duration_ns,
+                execution.run_id,
+                execution.step_index,
+                execution.attempt,
+                handoff.launch_id,
+            ),
+        ).rowcount
+        if updated != 1:
+            raise RunOutcomeWriteError("interactive handoff changed during exit recording")
+    return True
 
 
 def record_step_outcome(
@@ -199,6 +591,8 @@ def record_step_outcome(
     outputs: dict[str, Any],
     error_category: str | None,
     finish_run: bool,
+    run_settings: dict[str, str] | None = None,
+    handoff: InteractiveHandoffState | None = None,
 ) -> None:
     """Save a terminal step outcome and, when needed, its run outcome together."""
     if not isinstance(execution, StepExecution):
@@ -214,19 +608,62 @@ def record_step_outcome(
         _validate_nonempty_text(error_category, "error_category")
     if not isinstance(finish_run, bool):
         raise ValueError("finish_run must be a boolean")
+    if run_settings is not None and status != "succeeded":
+        raise ValueError("run_settings require a succeeded step")
+    run_settings_json = (
+        _json_string_dict(run_settings, "run_settings") if run_settings is not None else None
+    )
+    if handoff is not None:
+        handoff = _validate_handoff(handoff)
+        if handoff.phase != "exited" or handoff.execution != execution:
+            raise ValueError("handoff does not identify an exited step execution")
+        if duration_ns != handoff.duration_ns:
+            raise ValueError("handoff duration does not match step outcome")
 
     with _write_transaction() as database:
+        origin_id = None
+        if handoff is not None:
+            current = database.execute(
+                """
+                SELECT event.type, event.name, event.payload
+                FROM workflow_interactive_handoff AS handoff
+                JOIN event ON event.id = handoff.exit_event_id
+                WHERE handoff.run_id = ? AND handoff.step_index = ? AND handoff.attempt = ?
+                  AND handoff.launch_id = ? AND handoff.phase = 'exited'
+                  AND handoff.exit_event_id = ? AND handoff.duration_ns = ?
+                """,
+                (
+                    execution.run_id,
+                    execution.step_index,
+                    execution.attempt,
+                    handoff.launch_id,
+                    handoff.exit_event_id,
+                    handoff.duration_ns,
+                ),
+            ).fetchone()
+            if current is None:
+                raise RunOutcomeWriteError("interactive handoff is not ready to apply")
+            event_exit_code, event_launch_error = _interactive_exit_result(
+                *current, execution, handoff.launch_id
+            )
+            if (
+                event_exit_code != handoff.exit_code
+                or event_launch_error != handoff.launch_error
+            ):
+                raise RunOutcomeWriteError("interactive handoff event does not match its state")
+            origin_id = handoff.exit_event_id
         database.execute(
             """
             INSERT INTO worklog
                 (run_id, step_id, origin_id, previous_status, status, changed_at,
                  step_index, step_version, config_hash, duration_ns, inputs, outputs,
-                 error_category)
-            VALUES (?, ?, NULL, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 error_category, attempt)
+            VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 execution.run_id,
                 execution.step_id,
+                origin_id,
                 status,
                 changed_at,
                 execution.step_index,
@@ -236,10 +673,108 @@ def record_step_outcome(
                 inputs_json,
                 outputs_json,
                 error_category,
+                execution.attempt,
             ),
         )
+        if status == "succeeded":
+            advanced = database.execute(
+                """
+                UPDATE workflow_run_state
+                SET completed_steps = ?
+                WHERE run_id = ? AND completed_steps = ?
+                """,
+                (execution.step_index, execution.run_id, execution.step_index - 1),
+            ).rowcount
+            if advanced != 1:
+                raise RunOutcomeWriteError("workflow run progress is inconsistent")
+        if run_settings_json is not None:
+            database.execute(
+                """
+                INSERT INTO run_settings (run_id, settings) VALUES (?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET settings = excluded.settings
+                """,
+                (execution.run_id, run_settings_json),
+            )
         if finish_run:
             _finish_run(database, execution.run_id, status, changed_at)
+        if handoff is not None:
+            removed = database.execute(
+                """
+                DELETE FROM workflow_interactive_handoff
+                WHERE run_id = ? AND step_index = ? AND attempt = ? AND launch_id = ?
+                  AND phase = 'exited' AND exit_event_id = ?
+                """,
+                (
+                    execution.run_id,
+                    execution.step_index,
+                    execution.attempt,
+                    handoff.launch_id,
+                    handoff.exit_event_id,
+                ),
+            ).rowcount
+            if removed != 1:
+                raise RunOutcomeWriteError("interactive handoff changed during outcome recording")
+
+
+def abandon_interactive_handoff(handoff: InteractiveHandoffState, changed_at: str) -> bool:
+    """Record an interrupted interactive attempt without finishing its workflow run."""
+    handoff = _validate_handoff(handoff)
+    if handoff.phase not in {"ready", "launched"}:
+        return False
+    _validate_nonempty_text(changed_at, "changed_at")
+    execution = handoff.execution
+    with _write_transaction() as database:
+        current = database.execute(
+            """
+            SELECT 1
+            FROM workflow_interactive_handoff
+            WHERE run_id = ? AND step_index = ? AND attempt = ? AND launch_id = ?
+              AND phase IN ('ready', 'launched')
+            """,
+            (
+                execution.run_id,
+                execution.step_index,
+                execution.attempt,
+                handoff.launch_id,
+            ),
+        ).fetchone()
+        if current is None:
+            return False
+        database.execute(
+            """
+            INSERT INTO worklog
+                (run_id, step_id, origin_id, previous_status, status, changed_at,
+                 step_index, step_version, config_hash, duration_ns, inputs, outputs,
+                 error_category, attempt)
+            VALUES (?, ?, NULL, 'running', 'interrupted', ?, ?, ?, ?, NULL, '{}', '{}',
+                    'interrupted', ?)
+            """,
+            (
+                execution.run_id,
+                execution.step_id,
+                changed_at,
+                execution.step_index,
+                execution.step_version,
+                execution.config_hash,
+                execution.attempt,
+            ),
+        )
+        removed = database.execute(
+            """
+            DELETE FROM workflow_interactive_handoff
+            WHERE run_id = ? AND step_index = ? AND attempt = ? AND launch_id = ?
+              AND phase IN ('ready', 'launched')
+            """,
+            (
+                execution.run_id,
+                execution.step_index,
+                execution.attempt,
+                handoff.launch_id,
+            ),
+        ).rowcount
+        if removed != 1:
+            raise RunOutcomeWriteError("interactive handoff changed during abandonment")
+    return True
 
 
 def finish_workflow_run(run_id: str, status: str, finished_at: str) -> None:
@@ -267,6 +802,254 @@ def _finish_run(database: sqlite3.Connection, run_id: str, status: str, finished
         raise RunOutcomeWriteError("could not save workflow run outcome") from error
     if updated != 1:
         raise RunOutcomeWriteError("workflow run is not running")
+
+
+def _decode_string_dict(value: object, name: str) -> dict[str, str]:
+    if not isinstance(value, str):
+        raise ResumeStateUnavailable(f"saved {name} is invalid")
+    try:
+        decoded = json.loads(value)
+    except json.JSONDecodeError as error:
+        raise ResumeStateUnavailable(f"saved {name} is invalid") from error
+    if not isinstance(decoded, dict) or not all(
+        isinstance(key, str) and isinstance(item, str) for key, item in decoded.items()
+    ):
+        raise ResumeStateUnavailable(f"saved {name} is invalid")
+    return decoded
+
+
+def _resume_state_from_database(database: sqlite3.Connection, run_id: str) -> ResumeState | None:
+    tables = {
+        row[0]
+        for row in database.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    legacy_settings = "run_settings" in tables and database.execute(
+        "SELECT 1 FROM run_settings WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    legacy_worklog = "worklog" in tables and database.execute(
+        "SELECT 1 FROM worklog WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if "workflow_run" not in tables:
+        if legacy_settings or legacy_worklog:
+            raise ResumeStateUnavailable("workflow run predates resume state")
+        return None
+
+    run = database.execute(
+        """
+        SELECT run_id, config_path, config_hash, step_count, status
+        FROM workflow_run WHERE run_id = ?
+        """,
+        (run_id,),
+    ).fetchone()
+    if run is None:
+        if legacy_settings or legacy_worklog:
+            raise ResumeStateUnavailable("workflow run predates resume state")
+        return None
+    if "workflow_run_state" not in tables:
+        raise ResumeStateUnavailable("workflow run predates resume state")
+
+    state = database.execute(
+        """
+        SELECT checkout_path, working_directory, cli_settings, completed_steps
+        FROM workflow_run_state WHERE run_id = ?
+        """,
+        (run_id,),
+    ).fetchone()
+    if state is None:
+        raise ResumeStateUnavailable("workflow run has no saved resume state")
+
+    config_path, config_hash, step_count, status = run[1:]
+    checkout_path, working_directory, cli_settings_json, completed_steps = state
+    try:
+        _validate_nonempty_text(config_path, "config_path")
+        _validate_nonempty_text(config_hash, "config_hash")
+        checkout_path = _validate_absolute_path(checkout_path, "checkout_path")
+        working_directory = _validate_absolute_path(working_directory, "working_directory")
+    except ValueError as error:
+        raise ResumeStateUnavailable("workflow run has invalid saved state") from error
+    if (
+        not isinstance(step_count, int)
+        or isinstance(step_count, bool)
+        or step_count < 0
+        or not isinstance(completed_steps, int)
+        or isinstance(completed_steps, bool)
+        or not 0 <= completed_steps <= step_count
+        or status not in {"running", "succeeded", "failed", "interrupted"}
+    ):
+        raise ResumeStateUnavailable("workflow run has invalid saved state")
+
+    settings = None
+    if "run_settings" in tables:
+        setting_row = database.execute(
+            "SELECT settings FROM run_settings WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if setting_row is not None:
+            settings = _decode_string_dict(setting_row[0], "run settings")
+
+    rows = database.execute(
+        """
+        SELECT worklog.step_index, worklog.status
+        FROM worklog
+        LEFT JOIN event ON event.id = worklog.origin_id
+        WHERE worklog.run_id = ?
+          AND (
+              worklog.origin_id IS NULL
+              OR (event.type = 'IntegrationEvent' AND event.name = 'InteractiveLaunchFinished')
+          )
+          AND worklog.status IN ('succeeded', 'failed', 'interrupted')
+        ORDER BY worklog.step_index, worklog.attempt
+        """,
+        (run_id,),
+    ).fetchall()
+    outcomes = {step_index: outcome for step_index, outcome in rows}
+    if any(outcomes.get(index) != "succeeded" for index in range(1, completed_steps + 1)):
+        raise ResumeStateUnavailable("workflow run has an incomplete saved step prefix")
+    if any(index is not None and index > completed_steps and outcome == "succeeded" for index, outcome in outcomes.items()):
+        raise ResumeStateUnavailable("workflow run has inconsistent saved step progress")
+
+    return ResumeState(
+        run_id=run[0],
+        config_path=config_path,
+        config_hash=config_hash,
+        checkout_path=checkout_path,
+        working_directory=working_directory,
+        cli_settings=_decode_string_dict(cli_settings_json, "command-line settings"),
+        completed_steps=completed_steps,
+        step_count=step_count,
+        status=status,
+        settings=settings,
+    )
+
+
+def _load_resume_state(read_write: bool, run_id: str) -> ResumeState | None:
+    if not DATABASE_PATH.exists():
+        raise FileNotFoundError("database does not exist")
+    mode = "rw" if read_write else "ro"
+    database_uri = f"{DATABASE_PATH.resolve().as_uri()}?mode={mode}"
+    with closing(sqlite3.connect(database_uri, uri=True, autocommit=True)) as database:
+        database.execute("BEGIN")
+        try:
+            return _resume_state_from_database(database, run_id)
+        finally:
+            database.execute("ROLLBACK")
+
+
+def load_resume_state(run_id: str) -> ResumeState | None:
+    """Load a saved run without creating or migrating the local database.
+
+    Read-only mode is preferred.  SQLite can only recover a hot rollback journal
+    with write access, so resume makes one read-write retry for that exact error.
+    """
+    _validate_nonempty_text(run_id, "run_id")
+    try:
+        return _load_resume_state(False, run_id)
+    except sqlite3.OperationalError as error:
+        readonly_rollback = getattr(sqlite3, "SQLITE_READONLY_ROLLBACK", None)
+        if getattr(error, "sqlite_errorcode", None) != readonly_rollback:
+            raise
+    return _load_resume_state(True, run_id)
+
+
+def reopen_workflow_run(state: ResumeState, changed_at: str) -> None:
+    """Close any abandoned attempt and make a saved unfinished run active again."""
+    if not isinstance(state, ResumeState):
+        raise ValueError("state must be a ResumeState")
+    _validate_nonempty_text(changed_at, "changed_at")
+    if state.status == "succeeded":
+        raise ValueError("a succeeded workflow run cannot reopen")
+
+    with _write_transaction() as database:
+        has_handoffs = database.execute(
+            """
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'workflow_interactive_handoff'
+            """
+        ).fetchone() is not None
+        handoff_filter = """
+              AND NOT EXISTS (
+                  SELECT 1 FROM workflow_interactive_handoff AS handoff
+                  WHERE handoff.run_id = start.run_id
+                    AND handoff.step_index = start.step_index
+                    AND handoff.attempt = start.attempt
+              )
+        """ if has_handoffs else ""
+        database.execute(
+            """
+            INSERT INTO worklog
+                (run_id, step_id, origin_id, previous_status, status, changed_at,
+                 step_index, step_version, config_hash, duration_ns, inputs, outputs,
+                 error_category, attempt)
+            SELECT start.run_id, start.step_id, NULL, 'running', 'interrupted', ?,
+                   start.step_index, start.step_version, start.config_hash, NULL,
+                   '{}', '{}', 'interrupted', start.attempt
+            FROM worklog AS start
+            WHERE start.run_id = ? AND start.origin_id IS NULL AND start.status = 'running'
+              AND NOT EXISTS (
+                  SELECT 1 FROM worklog AS outcome
+                  WHERE outcome.run_id = start.run_id
+                    AND outcome.step_index = start.step_index
+                    AND outcome.attempt = start.attempt
+                    AND (
+                        outcome.origin_id IS NULL
+                        OR EXISTS (
+                            SELECT 1 FROM event AS event
+                            WHERE event.id = outcome.origin_id
+                              AND event.type = 'IntegrationEvent'
+                              AND event.name = 'InteractiveLaunchFinished'
+                        )
+                    )
+                    AND outcome.status IN ('succeeded', 'failed', 'interrupted')
+              )
+            """ + handoff_filter,
+            (changed_at, state.run_id),
+        )
+        reopened = database.execute(
+            """
+            UPDATE workflow_run
+            SET status = 'running', finished_at = NULL
+            WHERE run_id = ? AND status != 'succeeded'
+            """,
+            (state.run_id,),
+        ).rowcount
+        if reopened != 1:
+            raise ResumeStateUnavailable("workflow run cannot reopen")
+
+
+def save_step_session(run_id: str, step_index: int, provider: str, session_id: str) -> None:
+    """Save or replace the external session reference for one workflow step."""
+    _validate_nonempty_text(run_id, "run_id")
+    step_index = _validate_step_index(step_index)
+    _validate_nonempty_text(provider, "provider")
+    _validate_nonempty_text(session_id, "session_id")
+    with _write_transaction() as database:
+        database.execute(
+            """
+            INSERT INTO workflow_step_session (run_id, step_index, provider, session_id)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(run_id, step_index) DO UPDATE SET
+                provider = excluded.provider,
+                session_id = excluded.session_id
+            """,
+            (run_id, step_index, provider, session_id),
+        )
+
+
+def load_step_session(run_id: str, step_index: int) -> AgentSession | None:
+    """Return the session reference for one step without creating the database."""
+    _validate_nonempty_text(run_id, "run_id")
+    step_index = _validate_step_index(step_index)
+    if not DATABASE_PATH.exists():
+        raise FileNotFoundError("database does not exist")
+    database_uri = f"{DATABASE_PATH.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(database_uri, uri=True, autocommit=True)) as database:
+        row = database.execute(
+            """
+            SELECT provider, session_id FROM workflow_step_session
+            WHERE run_id = ? AND step_index = ?
+            """,
+            (run_id, step_index),
+        ).fetchone()
+    return AgentSession(*row) if row is not None else None
 
 
 def read_run_history(run_id: str) -> RunHistory | None:
@@ -354,16 +1137,49 @@ def read_run_history(run_id: str) -> RunHistory | None:
                 )
                 return RunHistory(run, settings_saved, steps, False)
 
+            handoff = None
+            if "workflow_interactive_handoff" in tables:
+                handoff_row = database.execute(
+                    """
+                    SELECT handoff.run_id, start.step_id, handoff.step_index, start.step_version,
+                           start.config_hash, handoff.attempt, handoff.launch_id, handoff.phase,
+                           handoff.exit_event_id, handoff.duration_ns,
+                           event.type, event.name, event.payload
+                    FROM workflow_interactive_handoff AS handoff
+                    JOIN worklog AS start
+                      ON start.run_id = handoff.run_id
+                     AND start.step_index = handoff.step_index
+                     AND start.attempt = handoff.attempt
+                     AND start.origin_id IS NULL
+                     AND start.status = 'running'
+                    LEFT JOIN event ON event.id = handoff.exit_event_id
+                    WHERE handoff.run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchone()
+                if handoff_row is not None:
+                    handoff = _handoff_state_from_row(handoff_row)
+
             steps: tuple[dict[str, Any], ...] = ()
             if "worklog" in tables:
+                worklog_columns = {
+                    row[1] for row in database.execute("PRAGMA table_info(worklog)")
+                }
+                attempt_column = "worklog.attempt" if "attempt" in worklog_columns else "NULL"
                 rows = database.execute(
-                    """
+                    f"""
                     SELECT worklog.step_index, worklog.step_version, worklog.status,
                            worklog.changed_at, worklog.duration_ns, worklog.inputs,
-                           worklog.outputs, worklog.error_category, step.name AS step_name
+                           worklog.outputs, worklog.error_category, step.name AS step_name,
+                           {attempt_column} AS attempt
                     FROM worklog
                     JOIN step ON step.id = worklog.step_id
-                    WHERE worklog.run_id = ? AND worklog.origin_id IS NULL
+                    LEFT JOIN event ON event.id = worklog.origin_id
+                    WHERE worklog.run_id = ?
+                      AND (
+                          worklog.origin_id IS NULL
+                          OR (event.type = 'IntegrationEvent' AND event.name = 'InteractiveLaunchFinished')
+                      )
                     ORDER BY worklog.step_index, worklog.id
                     """,
                     (run_id,),
@@ -373,16 +1189,17 @@ def read_run_history(run_id: str) -> RunHistory | None:
                         "step_name": row["step_name"],
                         "step_index": row["step_index"],
                         "step_version": row["step_version"],
+                        "attempt": row["attempt"],
                         "status": row["status"],
                         "changed_at": row["changed_at"],
                         "duration_ns": row["duration_ns"],
-                        "inputs": json.loads(row["inputs"]) if row["inputs"] else None,
-                        "outputs": json.loads(row["outputs"]) if row["outputs"] else None,
+                        "inputs": _history_observation(row["inputs"]),
+                        "outputs": _history_observation(row["outputs"]),
                         "error_category": row["error_category"],
                     }
                     for row in rows
                 )
-            return RunHistory(dict(run_row), settings_saved, steps, False)
+            return RunHistory(dict(run_row), settings_saved, steps, False, handoff)
         finally:
             database.execute("ROLLBACK")
 

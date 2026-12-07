@@ -2,10 +2,13 @@ import argparse
 import hashlib
 import inspect
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from graphlib import CycleError, TopologicalSorter
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from string import Formatter
 
+from command_line_input import BuiltInStep as CommandLineInputStep, resolve_setting
 from parse_workflow import parse_workflow_document
 from workflow_step import RunContext, StepError, WorkflowStep
 
@@ -52,7 +55,8 @@ def load_step(path: Path) -> WorkflowStep:
     module = module_from_spec(spec)
     sys.modules[module_name] = module
     try:
-        spec.loader.exec_module(module)
+        # A step edited before resume can have the same size and timestamp.
+        exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
     except (Exception, SystemExit):
         del sys.modules[module_name]
         raise
@@ -80,6 +84,112 @@ def load_step(path: Path) -> WorkflowStep:
     return step
 
 
+def configured_step(step_type: str, config: dict[str, object]) -> WorkflowStep:
+    if "script_path" in config:
+        return load_step(script_path(config))
+    if step_type == "command_line_input":
+        return CommandLineInputStep()
+    if step_type == "interactive":
+        from interactive import Step
+
+        return Step()
+    raise StepConfigurationError(f"type {step_type!r} requires a script_path")
+
+
+def template_fields(template: str, *, nested: bool = False) -> set[str]:
+    names = set()
+    for _, field, spec, _ in Formatter().parse(template):
+        if field is None:
+            continue
+        name = field.partition(".")[0].partition("[")[0]
+        if not name or name.isdecimal():
+            raise ValueError("a settings template requires named inputs")
+        names.add(name)
+        if "{" in spec:
+            if nested:
+                raise ValueError("a settings template has too many nested fields")
+            names.update(template_fields(spec, nested=True))
+    return names
+
+
+def configure_run_settings(
+    context: RunContext,
+    steps: list[ConfiguredStep],
+    inputs: dict[str, list[int]],
+) -> RunContext:
+    built_in_inputs = {
+        index: step.script for index, step in enumerate(steps)
+        if isinstance(step.script, CommandLineInputStep)
+    }
+    first_interactive = next((
+        index for index, step in enumerate(steps)
+        if step.config["type"] == "interactive" and "script_path" not in step.config
+    ), None)
+    if not built_in_inputs and first_interactive is None:
+        return context
+
+    definitions = context.setting_definitions
+    if any(not isinstance(name, str) or not name.strip() for name in definitions):
+        raise ValueError("setting names must be nonempty strings")
+    templates = {name: value for name, value in definitions.items() if isinstance(value, str)}
+    if first_interactive is not None and not templates.get("dir", "").strip():
+        raise ValueError(f"step {steps[first_interactive].name}: settings dir must be a nonempty string")
+    if "dir" in templates and (not templates["dir"].strip() or "\0" in templates["dir"]):
+        raise ValueError("settings dir must be a valid directory path")
+
+    references = {}
+    for name, template in templates.items():
+        try:
+            references[name] = template_fields(template)
+        except ValueError as error:
+            raise ValueError(f"settings {name}: invalid template") from error
+    try:
+        order = tuple(TopologicalSorter({
+            name: names.intersection(templates) for name, names in references.items()
+        }).static_order())
+    except CycleError as error:
+        raise ValueError("settings templates contain a circular reference") from error
+
+    settings = context.settings.copy()
+    dependencies: dict[str, set[str]] = {}
+    for name in order:
+        dependencies[name] = {
+            source for field in references[name] for source in dependencies.get(field, {field})
+        }
+        if not dependencies[name]:
+            try:
+                settings[name] = resolve_setting(name, templates[name], settings)
+            except StepError as error:
+                raise ValueError(f"settings {name}: invalid template") from error
+
+    if "dir" in settings and (not settings["dir"].strip() or "\0" in settings["dir"]):
+        raise ValueError("settings dir must be a valid directory path")
+
+    directory_sources = []
+    for name in sorted(dependencies.get("dir", ())):
+        positions = inputs.get(name, [])
+        if len(positions) > 1:
+            conflicts = ", ".join(f"{steps[index].name} ({index + 1})" for index in positions)
+            raise ValueError(f"settings dir references {name}, which is collected by multiple steps: {conflicts}")
+        if not positions or (first_interactive is not None and positions[0] >= first_interactive):
+            raise ValueError(f"settings dir references {name} without an earlier input step")
+        if context.cli_inputs and not context.cli_inputs.get(name, "").strip():
+            raise ValueError(f"settings dir requires an input value for {name}")
+        directory_sources.append(positions[0])
+
+    directory_ready_at = max(directory_sources, default=-1)
+    if directory_sources and first_interactive is not None and not any(
+        step.script.saves_run_settings for step in steps[directory_ready_at:first_interactive]
+    ):
+        raise ValueError("settings dir requires an input step that saves run settings before interactive use")
+
+    ordered_templates = {name: templates[name] for name in order}
+    for index, step in built_in_inputs.items():
+        step.templates = ordered_templates
+        step.require_directory = "dir" in templates and index >= directory_ready_at
+    return replace(context, settings=settings)
+
+
 def validate_workflow(
     path: Path, cli_inputs: dict[str, str]
 ) -> tuple[RunContext, list[ConfiguredStep]]:
@@ -87,14 +197,21 @@ def validate_workflow(
     return validated.context, validated.steps
 
 
-def prepare_workflow(path: Path, cli_inputs: dict[str, str]) -> ValidatedWorkflow:
+def prepare_workflow(
+    path: Path, cli_inputs: dict[str, str], *, expected_hash: str | None = None
+) -> ValidatedWorkflow:
     config_path = path.resolve()
     contents = config_path.read_bytes()
+    config_hash = hashlib.sha256(contents).hexdigest()
+    if expected_hash is not None and config_hash != expected_hash:
+        raise ValueError("Workflow YAML changed since the run started.")
     workflow = parse_workflow_document(contents)
-    context = RunContext(cli_inputs=cli_inputs, setting_definitions=workflow["settings"])
+    context = RunContext(
+        cli_inputs=cli_inputs, setting_definitions=workflow["settings"], workflow_path=config_path,
+    )
     steps = []
-    input_names = set()
-    settings_step = None
+    input_steps: dict[str, list[int]] = {}
+    legacy_settings_step = None
 
     for reference in workflow["steps"]:
         name = reference[1:]
@@ -106,7 +223,7 @@ def prepare_workflow(path: Path, cli_inputs: dict[str, str]) -> ValidatedWorkflo
             raise ValueError(f"step {name}: type must be a nonempty string")
 
         try:
-            step = load_step(script_path(config))
+            step = configured_step(step_type, config)
             step.validate(context, config)
         except StepError as error:
             _, reason = StepError.diagnostic(error, context.setting_definitions)
@@ -120,20 +237,20 @@ def prepare_workflow(path: Path, cli_inputs: dict[str, str]) -> ValidatedWorkflo
         except (Exception, SystemExit) as error:
             raise ValueError(f"step {name}: script could not be loaded or validated") from error
 
-        if step_type == "command_line_input":
-            names = config.get("input")
-            if isinstance(names, list):
-                input_names.update(name for name in names if isinstance(name, str))
-        if step.saves_run_settings or step.creates_run:
-            if settings_step is not None:
-                raise ValueError(f"step {name}: run settings are already configured in step {settings_step}")
-            settings_step = name
+        names = config.get("input")
+        if step_type == "command_line_input" and isinstance(names, list):
+            for input_name in {item for item in names if isinstance(item, str)}:
+                input_steps.setdefault(input_name, []).append(len(steps))
+        if step.creates_run or (step.saves_run_settings and "script_path" in config):
+            if legacy_settings_step is not None:
+                raise ValueError(f"step {name}: run settings are already configured in step {legacy_settings_step}")
+            legacy_settings_step = name
         steps.append(ConfiguredStep(name, config, step))
 
-    unknown = cli_inputs.keys() - input_names
+    unknown = cli_inputs.keys() - input_steps.keys()
     if unknown:
         raise ValueError(f"unknown settings: {', '.join(sorted(unknown))}")
-    return ValidatedWorkflow(config_path, hashlib.sha256(contents).hexdigest(), context, steps)
+    return ValidatedWorkflow(config_path, config_hash, configure_run_settings(context, steps, input_steps), steps)
 
 
 def parse_setting(argument: str) -> tuple[str, str]:

@@ -8,9 +8,15 @@ if [ ! -x "$python" ]; then
     exit 1
 fi
 
-if [ "${1-}" = "history" ]; then
-    shift
-    exec "$python" "$root/scripts/run_history.py" "$@"
-fi
+case "${1-}" in
+    history)
+        shift
+        exec "$python" "$root/scripts/run_history.py" "$@"
+        ;;
+    resume)
+        shift
+        exec "$python" "$root/scripts/resume_workflow.py" "$@"
+        ;;
+esac
 
 exec "$python" "$root/scripts/main.py" "$root/examples/workflow.yml" "$@"
