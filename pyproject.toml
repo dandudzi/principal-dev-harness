@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "principal-dev-harness"
+version = "0.1.0"
+description = "Coordinate coding workflows with existing agent harnesses."
+requires-python = ">=3.15,<3.16"
+dependencies = [
+    "PyYAML==6.0.4",
+]
+
+[project.scripts]
+harness = "principal_dev_harness.cli:main"
+
+[tool.setuptools]
+packages = [
+    "principal_dev_harness",
+    "principal_dev_harness.migrations",
+    "principal_dev_harness.resources",
+]
+package-dir = { principal_dev_harness = "scripts", "principal_dev_harness.resources" = "examples" }
+
+[tool.setuptools.package-data]
+principal_dev_harness = ["migrations/*.sql"]
+"principal_dev_harness.resources" = ["workflow.yml", "articulated_problem.md.template"]

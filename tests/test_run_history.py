@@ -3,6 +3,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tomllib
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -15,11 +16,12 @@ class RunHistoryTests(unittest.TestCase):
         project = Path(__file__).resolve().parents[1]
         shutil.copytree(project / "scripts", self.root / "scripts")
         shutil.copy2(project / "harness", self.root / "harness")
+        shutil.copy2(project / "pyproject.toml", self.root / "pyproject.toml")
         python = self.root / ".venv" / "bin" / "python"
         python.parent.mkdir(parents=True)
         python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
         python.chmod(0o755)
-        self.database_path = self.root / "db.sqlite3"
+        self.database_path = self.root / ".harness" / "db.sqlite3"
         self.setup_command = [sys.executable, "scripts/setup.py"]
         self.history_command = ["./harness", "history"]
 
@@ -27,6 +29,7 @@ class RunHistoryTests(unittest.TestCase):
         subprocess.run(self.setup_command, cwd=self.root, check=True)
 
     def apply_version_two_migrations(self):
+        self.database_path.parent.mkdir(exist_ok=True)
         with closing(sqlite3.connect(self.database_path, autocommit=True)) as database:
             for version in (1, 2):
                 migration = self.root / "scripts" / "migrations" / f"{version:04d}_migration.sql"
@@ -47,6 +50,27 @@ class RunHistoryTests(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+
+    def test_history_shows_the_harness_version_and_reads_unversioned_runs(self):
+        self.apply_current_migrations()
+        with (self.root / "pyproject.toml").open("rb") as metadata:
+            version = tomllib.load(metadata)["project"]["version"]
+        with closing(sqlite3.connect(self.database_path, autocommit=True)) as database:
+            database.executemany(
+                """
+                INSERT INTO workflow_run (
+                    run_id, config_path, config_hash, step_count, started_at,
+                    finished_at, status, harness_version
+                )
+                VALUES (?, 'workflow.yml', 'hash', 0, 'start', 'end', 'succeeded', ?)
+                """,
+                [("current", version), ("legacy", None)],
+            )
+        for run_id, expected in (("current", version), ("legacy", "unknown")):
+            with self.subTest(run_id=run_id):
+                result = self.run_history(run_id)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"Harness version: {expected}", result.stdout)
 
     def test_history_shows_run_and_step_observations_in_execution_order(self):
         self.apply_current_migrations()

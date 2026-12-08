@@ -153,7 +153,7 @@ class WorkflowResumeTests(WorkflowTestCase):
 
     def run_resume(self, run_id, *, answers='', cwd=None):
         return subprocess.run(
-            ['./harness', 'resume', run_id], cwd=cwd or self.root, input=answers,
+            [str(self.root / 'harness'), 'resume', run_id], cwd=cwd or self.root, input=answers,
             capture_output=True, text=True, timeout=5,
         )
 
@@ -381,7 +381,11 @@ steps: [$broken]
 
     def test_resume_uses_original_working_directory_for_relative_files(self):
         working_directory = self.root / 'nested'
-        working_directory.mkdir()
+        steps = working_directory / 'scripts'
+        steps.mkdir(parents=True)
+        for script in ('failing.py', 'probe.py'):
+            shutil.copy2(self.root / 'scripts' / script, steps / script)
+        self.database = working_directory / '.harness' / 'db.sqlite3'
         workflow = """\
 settings: {}
 broken: {type: plain, script_path: scripts/failing.py}
@@ -392,9 +396,9 @@ steps: [$broken, $later]
         initial = self.run_script(cwd=working_directory)
         self.assertEqual(initial.returncode, 1, initial.stderr)
         run_id = self.database_rows('SELECT run_id FROM workflow_run')[0][0]
-        (self.root / 'scripts' / 'failing.py').write_text(PASSING_STEP, encoding='utf-8')
+        (steps / 'failing.py').write_text(PASSING_STEP, encoding='utf-8')
 
-        resumed = self.run_resume(run_id)
+        resumed = self.run_resume(run_id, cwd=working_directory)
 
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         self.assertTrue((working_directory / 'steps.jsonl').is_file())

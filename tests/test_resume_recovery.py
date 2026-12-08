@@ -13,7 +13,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-database = sqlite3.connect("db.sqlite3", autocommit=True)
+database = sqlite3.connect(".harness/db.sqlite3", autocommit=True)
 database.execute("PRAGMA cache_size = 5")
 database.execute("BEGIN IMMEDIATE")
 database.execute("UPDATE rollback_probe SET data = replace(data, 'a', 'b')")

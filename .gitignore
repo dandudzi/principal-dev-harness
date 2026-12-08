@@ -225,3 +225,6 @@ __marimo__/
 
 # Local plans
 /.plans/
+
+# Per-project Principal Dev Harness state
+/.harness/

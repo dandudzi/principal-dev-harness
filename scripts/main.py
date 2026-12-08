@@ -12,6 +12,7 @@ from uuid import uuid4
 from database import (
     DATABASE_PATH,
     RunOutcomeWriteError,
+    UnsupportedSchema,
     create_workflow_run,
     finish_workflow_run,
     record_step_outcome,
@@ -19,8 +20,10 @@ from database import (
 )
 from command_line_input import BuiltInStep as CommandLineInputStep
 from run_lock import RunLockError, lock_run
+from runtime import RUNTIME_DIRECTORY, harness_version
 from setup import setup
-from validate_workflow import PROJECT_ROOT, ValidatedWorkflow, add_workflow_arguments, prepare_workflow
+from validate_workflow import ValidatedWorkflow, add_workflow_arguments, prepare_workflow
+from workflow_recovery import resolve_items
 from workflow_step import InteractiveHandoff, RunContext, StepAgentSession, StepError, StepObservation
 
 
@@ -33,11 +36,11 @@ class InteractiveLaunchRequested:
     launch_id: str
 
     def launch(self) -> int:
-        launcher = PROJECT_ROOT / "scripts" / "interactive_launcher.py"
+        launcher = RUNTIME_DIRECTORY / "interactive_launcher.py"
         try:
             os.execv(sys.executable, [sys.executable, str(launcher), self.run_id, self.launch_id])
         except OSError:
-            LOGGER.error("Could not start the terminal launcher. Run ./harness resume %s", self.run_id)
+            LOGGER.error("Could not start the terminal launcher. Run harness resume %s", self.run_id)
             return 1
 
 
@@ -51,7 +54,8 @@ def run_workflow(workflow: ValidatedWorkflow, *, print_run_id: bool) -> int:
         try:
             create_workflow_run(
                 run_id, str(workflow.config_path), workflow.config_hash, len(workflow.steps),
-                utc_timestamp(), checkout_path=str(PROJECT_ROOT), working_directory=str(Path.cwd()),
+                utc_timestamp(), harness_version=harness_version(),
+                checkout_path=str(DATABASE_PATH.parent.parent), working_directory=str(Path.cwd()),
                 cli_settings=workflow.context.cli_inputs,
             )
         except sqlite3.Error:
@@ -66,12 +70,13 @@ def run_workflow(workflow: ValidatedWorkflow, *, print_run_id: bool) -> int:
     return outcome
 
 
-def _missing_context_file(error: FileNotFoundError, settings: dict[str, str]) -> str | None:
-    directory = settings.get("dir")
+def _missing_context_file(error: FileNotFoundError, context: RunContext) -> str | None:
+    directory = context.settings.get("dir")
     if not isinstance(directory, str) or not directory or not isinstance(error.filename, str):
         return None
     try:
-        relative = Path(error.filename).resolve().relative_to(Path(directory).resolve())
+        base = context.workflow_path.parent if context.workflow_path is not None else Path.cwd()
+        relative = Path(error.filename).resolve().relative_to((base / directory).resolve())
     except (OSError, ValueError):
         return None
     return f"Required context file {relative.as_posix()!r} is missing from the run directory."
@@ -91,12 +96,49 @@ def run_steps(
     write_stage = "step start"
 
     try:
-        for index, step in enumerate(workflow.steps[completed_steps:], start=completed_steps + 1):
+        index = completed_steps + 1
+        while index <= total:
+            step = workflow.steps[index - 1]
             position = f"[{index}/{total}] {step.name}"
             observation = StepObservation()
             status, error_category, detail = "succeeded", None, None
             run_settings = None
             write_stage = "step start"
+            if step.inputs:
+                write_stage = "input decision"
+                checked_at = utc_timestamp()
+                started = monotonic_ns()
+                retry_from = None
+                unavailable = ()
+                try:
+                    resolution = resolve_items(workflow, context, run_id, index, "input", step.inputs)
+                    retry_from = resolution.retry_from_step_index
+                    unavailable = resolution.unavailable
+                    if resolution.paused or retry_from is not None:
+                        status, error_category = "interrupted", "input_unavailable"
+                except (OSError, ValueError):
+                    status, error_category = "failed", "invalid_step_input"
+                if error_category is not None:
+                    write_stage = "step start"
+                    execution = record_step_start(run_id, step.name, index, checked_at)
+                    write_stage = "step outcome"
+                    record_step_outcome(
+                        execution, status=status, changed_at=utc_timestamp(),
+                        duration_ns=monotonic_ns() - started,
+                        inputs={"unavailable": [{"type": item.type, "key": item.key} for item in unavailable]},
+                        outputs={},
+                        error_category=error_category, finish_run=retry_from is None,
+                        retry_from_step_index=retry_from,
+                    )
+                    if retry_from is not None:
+                        index = retry_from
+                        continue
+                    if status == "interrupted":
+                        LOGGER.error("Paused. Run harness resume %s", run_id)
+                        return 130
+                    LOGGER.error("%s failed (%s).", position, error_category)
+                    return 1
+                write_stage = "step start"
             interactive = step.script.yields_terminal
             terminal_available = True
             if interactive:
@@ -148,7 +190,7 @@ def run_steps(
                 status = "interrupted" if error.reason == "terminal_required" else "failed"
                 error_category, detail = StepError.diagnostic(error, context.setting_definitions)
             except FileNotFoundError as error:
-                detail = _missing_context_file(error, context.settings)
+                detail = _missing_context_file(error, context)
                 status, error_category = "failed", "context_file_missing" if detail else "step_failed"
             except (Exception, SystemExit):
                 status, error_category = "failed", "step_failed"
@@ -190,12 +232,13 @@ def run_steps(
             LOGGER.log(logging.INFO if status == "succeeded" else logging.ERROR, "%s", message)
             if status == "interrupted":
                 if error_category == "terminal_required":
-                    LOGGER.error("Paused. Run ./harness resume %s", run_id)
+                    LOGGER.error("Paused. Run harness resume %s", run_id)
                 LOGGER.error("Workflow interrupted.")
                 return 130
             if status == "failed":
                 LOGGER.error("Workflow failed.")
                 return 1
+            index += 1
 
         # A final normal step persists the terminal run outcome atomically
         # with its worklog record.  This branch is only for a zero-step or
@@ -221,7 +264,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     try:
-        workflow = prepare_workflow(arguments.workflow_file, dict(arguments.set))
+        workflow = prepare_workflow(arguments.workflow_file, dict(arguments.set), verify_skills=True)
         setup()
         raise SystemExit(run_workflow(workflow, print_run_id=bool(arguments.set)))
     except OSError:
@@ -231,6 +274,9 @@ def main() -> None:
         LOGGER.error("%s: %s", arguments.workflow_file, error)
         raise SystemExit(1)
     except RunLockError as error:
+        LOGGER.error("%s", error)
+        raise SystemExit(1)
+    except UnsupportedSchema as error:
         LOGGER.error("%s", error)
         raise SystemExit(1)
     except sqlite3.Error:

@@ -4,6 +4,14 @@ settings:
   dir: ./.plans/{work-name}
   issue-key:
     type: optional
+  agents:
+    - agent:
+        name: default
+        harness: codex
+        model: gpt-6.2-sol
+        reasoning-level: high
+        mode: fast
+        approval: auto_review
 
 work_settings:
   type: command_line_input
@@ -14,27 +22,30 @@ work_settings:
 articulate_problem:
   type: interactive
   agent: default
-  harness: codex
   initial_prompt: "Work with user to create well structure problem definition that will be solved in next steps. You are not supposed to start resolving problem or finding soluition for it. Your job is to create well defined problem definition that will be used by other agents."
   output:
     - file:
-        name: problem_definition.md
-        template: problem_definition.md.template
+        name: articulated_problem.md
+        template_resource: articulated_problem.md.template
 
 problem_definition:
   type: interactive
   agent: default
-  harness: codex
-  initial_prompt: "/$skills[0] 'cat(file[0])'"
+  initial_prompt: "Defnie with the user what is the scope of the work, what is out of scope and how success of the work looks like."
   skills:
     - grilling
   input:
     - file:
+        name: articulated_problem.md
+  output:
+    - file:
         name: problem_definition.md
-        type: mandatory
 
 steps:
+  - $workflow_validation
   - $work_settings
   - $articulate_problem
-  # Reserved for the later problem definition step.
-  # - $problem_definition
+  - $problem_definition
+
+workflow_validation:
+  type: workflow_validation

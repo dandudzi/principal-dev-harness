@@ -79,7 +79,7 @@ class Step(WorkflowStep):
         pass
 
     def run(self, context, config):
-        with sqlite3.connect("db.sqlite3") as database:
+        with sqlite3.connect(".harness/db.sqlite3") as database:
             database.execute(config["sql"])
         return context
 """
@@ -89,10 +89,11 @@ class WorkflowTestCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         shutil.copytree(PROJECT / "scripts", self.root / "scripts")
+        shutil.copy2(PROJECT / "pyproject.toml", self.root / "pyproject.toml")
         (self.root / "scripts" / "probe.py").write_text(PROBE_STEP, encoding="utf-8")
         (self.root / "scripts" / "observing.py").write_text(OBSERVING_STEP, encoding="utf-8")
         (self.root / "scripts" / "trigger.py").write_text(TRIGGER_STEP, encoding="utf-8")
-        self.database = self.root / "db.sqlite3"
+        self.database = self.root / ".harness" / "db.sqlite3"
 
     def write_workflow(self, contents, path="workflow.yml"):
         (self.root / path).write_text(contents, encoding="utf-8")
@@ -137,6 +138,36 @@ class WorkflowValidationTests(WorkflowTestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.database.exists())
+
+    def test_relative_custom_script_and_file_resolve_from_the_workflow_directory(self):
+        directory = self.root / "configuration"
+        scripts = directory / "steps"
+        scripts.mkdir(parents=True)
+        (directory / "context.txt").write_text("project context", encoding="utf-8")
+        (scripts / "read.py").write_text("""\
+from workflow_step import WorkflowStep
+
+
+class Step(WorkflowStep):
+    def validate(self, context, config):
+        if not (context.workflow_path.parent / config['input_file']).is_file():
+            raise ValueError('missing input file')
+
+    def run(self, context, config):
+        print((context.workflow_path.parent / config['input_file']).read_text(encoding='utf-8'))
+        return context
+""", encoding="utf-8")
+        self.write_workflow("""\
+settings: {}
+read: {type: plain, script_path: steps/read.py, input_file: context.txt}
+steps: [$read]
+""", "configuration/workflow.yml")
+
+        result = self.run_script("configuration/workflow.yml")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "project context")
+        self.assertTrue(self.database.is_file())
 
     def test_validation_rejects_multiple_steps_that_create_the_run(self):
         self.write_workflow(WORK_SETTINGS + "steps: [$work_settings, $work_settings]\n")
@@ -399,7 +430,8 @@ steps: [$stop]
         result = self.run_script(cwd=elsewhere)
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.database.exists())
+        self.assertTrue((elsewhere / ".harness" / "db.sqlite3").exists())
+        self.assertFalse(self.database.exists())
 
     def test_main_uses_explicit_path(self):
         self.write_workflow("settings: {}\nsteps: []\n", "custom.yml")
@@ -415,18 +447,15 @@ steps: [$stop]
         self.assertEqual(result.stdout, "")
         self.assertFalse(self.database.exists())
 
-    def test_harness_launches_example_and_forwards_input_arguments(self):
+    def test_harness_runs_invoking_project_workflow_and_forwards_input_arguments(self):
         shutil.copy2(PROJECT / "harness", self.root / "harness")
         python = self.root / ".venv" / "bin" / "python"
         python.parent.mkdir(parents=True)
         python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
         python.chmod(0o755)
-        (self.root / "examples").mkdir()
-        shutil.copy2(PROJECT / "examples" / "workflow.yml", self.root / "examples" / "workflow.yml")
-        shutil.copy2(
-            PROJECT / "examples" / "problem_definition.md.template",
-            self.root / "examples" / "problem_definition.md.template",
-        )
+        shutil.copytree(PROJECT / "examples", self.root / "examples")
+        starter = (PROJECT / "examples" / "workflow.yml").read_text(encoding="utf-8")
+        self.write_workflow(starter.replace("  skills:\n    - grilling\n", ""))
 
         result = subprocess.run(
             ["./harness", "--set", "work-name=launcher"],
@@ -438,11 +467,12 @@ steps: [$stop]
             self.rows()[result.stdout.strip()], {"work-name": "launcher", "dir": "./.plans/launcher"}
         )
         self.assertTrue(UUID(result.stdout.strip()))
-        self.assertIn("[1/2] work_settings started", result.stderr)
-        self.assertIn("[2/2] articulate_problem interrupted", result.stderr)
+        self.assertIn("[1/4] workflow_validation succeeded", result.stderr)
+        self.assertIn("[2/4] work_settings started", result.stderr)
+        self.assertIn("[3/4] articulate_problem interrupted", result.stderr)
         self.assertIn("terminal_required", result.stderr)
         self.assertEqual(
-            self.database_rows("SELECT completed_steps FROM workflow_run_state"), [(1,)]
+            self.database_rows("SELECT completed_steps FROM workflow_run_state"), [(2,)]
         )
 
     def test_start_write_failure_prevents_the_step_from_running(self):

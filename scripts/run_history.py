@@ -1,8 +1,9 @@
 import argparse
 import json
 import sqlite3
+from datetime import UTC, datetime
 
-from database import read_run_history
+from database import UnsupportedSchema, read_run_history
 
 
 def _format_value(value: object) -> str:
@@ -17,6 +18,40 @@ def _format_duration(duration_ns: int | None) -> str:
     return f"{duration_ns / 1_000_000_000:.3f} s"
 
 
+def _history_time(timestamp: str) -> tuple[bool, datetime]:
+    try:
+        recorded_at = datetime.fromisoformat(timestamp)
+    except ValueError:
+        return True, datetime.min.replace(tzinfo=UTC)
+    if recorded_at.tzinfo is None:
+        recorded_at = recorded_at.replace(tzinfo=UTC)
+    return False, recorded_at
+
+
+def _format_diagnostic(entry: dict) -> str:
+    stage = entry["stage"]
+    result = entry["result"]
+    if stage == "codex_exit":
+        if entry["exit_code"] is None:
+            return f"Codex could not start ({result})."
+        return f"Codex exited with code {entry['exit_code']}."
+    if stage == "resume_started":
+        return f"{result.capitalize()} resume started."
+    if stage in {"launch_blocked", "resume_blocked"}:
+        message = f"Continuation stopped: {result}"
+        if entry["lock_path"] is not None:
+            message += f" Lock: {entry['lock_path']}; requesting PID: {entry['process_id']}"
+            if entry["codex_pid"] is not None:
+                message += f"; Codex PID: {entry['codex_pid']}"
+        return message
+    return {
+        "codex_started": "Codex started.",
+        "exit_saved": "Codex result saved.",
+        "resume_locks_acquired": "Resume acquired the workflow locks.",
+        "step_outcome_saved": "Interactive step outcome saved.",
+    }.get(stage, f"{stage}: {result}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Show saved workflow run history.")
     parser.add_argument("run_id", help="Workflow run ID")
@@ -25,6 +60,8 @@ def main() -> None:
         history = read_run_history(arguments.run_id)
     except FileNotFoundError:
         parser.exit(1, "Saved history database is unavailable.\n")
+    except UnsupportedSchema as error:
+        parser.exit(1, f"{error}\n")
     except (OSError, ValueError, sqlite3.Error):
         parser.exit(1, "Could not read saved run history.\n")
     if history is None:
@@ -33,6 +70,7 @@ def main() -> None:
     run = history.run
     print(f"Run ID: {run['run_id']}")
     print(f"Status: {run['status']}")
+    print(f"Harness version: {run['harness_version'] or 'unknown'}")
     if run["status"] == "running":
         print("Last recorded status: running")
     if history.legacy_settings_only:
@@ -47,7 +85,35 @@ def main() -> None:
         print("Settings: saved")
     if history.handoff is not None:
         print(f"Interactive handoff: {history.handoff.phase}")
-    for step in history.steps:
+        if history.handoff.phase == "exited":
+            saved_exit = history.handoff.launch_error or f"exit code {history.handoff.exit_code}"
+            print(f"Saved Codex result: {saved_exit}")
+    entries = [
+        (step["changed_at"], 0, step["id"], "step", step)
+        for step in history.steps
+    ]
+    entries.extend(
+        (entry["changed_at"], 1, entry["id"], "accepted", entry)
+        for entry in history.accepted_items
+    )
+    entries.extend(
+        (entry["occurred_at"], 2, entry["id"], "diagnostic", entry)
+        for entry in history.diagnostics
+    )
+    for _, _, _, kind, entry in sorted(entries, key=lambda row: (_history_time(row[0]), row[1], row[2])):
+        if kind == "accepted":
+            print(
+                f"[{_format_value(entry['step_index'])}] accepted missing "
+                f"{entry['item_direction']} {entry['item_type']} {entry['item_key']}"
+            )
+            continue
+        if kind == "diagnostic":
+            print(
+                f"[{entry['occurred_at']}] [step {entry['step_index']}, attempt {entry['attempt']}] "
+                f"{_format_diagnostic(entry)}"
+            )
+            continue
+        step = entry
         position = _format_value(step['step_index'])
         version = _format_value(step['step_version'])
         duration = _format_duration(step["duration_ns"])
@@ -63,6 +129,8 @@ def main() -> None:
             print(f"  outputs: {json.dumps(step['outputs'], sort_keys=True)}")
         if step['error_category'] is not None:
             print(f"  error: {step['error_category']}")
+        if step.get("retry_from_step_index") is not None:
+            print(f"  Approved retry from step {step['retry_from_step_index']}.")
 
 
 if __name__ == "__main__":

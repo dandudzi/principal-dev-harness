@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version from pyproject.toml, without the v prefix
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the master branch
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -eu
+          test "$REF" = 'refs/heads/master' || {
+            echo 'Run the Release workflow from master.' >&2
+            exit 1
+          }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - name: Check requested version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          package_version=$(mise exec -- python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+          test "$REQUESTED_VERSION" = "$package_version" || {
+            printf 'Requested version %s differs from package version %s.\n' "$REQUESTED_VERSION" "$package_version" >&2
+            exit 1
+          }
+      - name: Reject an existing release tag
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "Release tag v$VERSION already exists." >&2
+            exit 1
+          fi
+          if [ "$status" -ne 2 ]; then
+            echo 'Could not check existing release tags.' >&2
+            exit 1
+          fi
+      - name: Install Python dependencies
+        run: mise exec -- python -m pip install -r requirements.txt
+      - name: Run Python tests
+        run: mise exec -- python -m unittest discover -s tests -v
+
+  publish:
+    needs: test
+    if: github.ref == 'refs/heads/master' && needs.test.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Publish the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "Release tag v$VERSION already exists." >&2
+            exit 1
+          fi
+          if [ "$status" -ne 2 ]; then
+            echo 'Could not check existing release tags.' >&2
+            exit 1
+          fi
+          gh release create "v$VERSION" --target "$TESTED_SHA" --generate-notes

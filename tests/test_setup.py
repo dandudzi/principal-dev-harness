@@ -16,8 +16,9 @@ class SetupTests(unittest.TestCase):
             shutil.copytree(scripts, root / "scripts")
             command = [sys.executable, "scripts/setup.py"]
             subprocess.run(command, cwd=root, check=True)
+            database_path = root / ".harness" / "db.sqlite3"
 
-            with closing(sqlite3.connect(root / "db.sqlite3", autocommit=True)) as db:
+            with closing(sqlite3.connect(database_path, autocommit=True)) as db:
                 db.execute("PRAGMA foreign_keys = ON")
                 step = db.execute(
                     "INSERT INTO step (name, config_path) VALUES ('review_code', 'workflow.toml')"
@@ -38,7 +39,7 @@ class SetupTests(unittest.TestCase):
 
             subprocess.run(command, cwd=root, check=True)
 
-            with closing(sqlite3.connect(root / "db.sqlite3")) as db:
+            with closing(sqlite3.connect(database_path)) as db:
                 rows = db.execute(
                     """
                     SELECT step.name, event.name, worklog.status

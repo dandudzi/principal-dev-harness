@@ -10,10 +10,8 @@ from string import Formatter
 
 from command_line_input import BuiltInStep as CommandLineInputStep, resolve_setting
 from parse_workflow import parse_workflow_document
-from workflow_step import RunContext, StepError, WorkflowStep
-
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+from workflow_io import WorkflowItem, compile_step_items, validate_declared_inputs
+from workflow_step import AgentDefinition, RunContext, StepError, WorkflowStep
 
 
 @dataclass(frozen=True)
@@ -21,6 +19,8 @@ class ConfiguredStep:
     name: str
     config: dict[str, object]
     script: WorkflowStep
+    inputs: tuple[WorkflowItem, ...]
+    outputs: tuple[WorkflowItem, ...]
 
 
 @dataclass(frozen=True)
@@ -35,15 +35,99 @@ class StepConfigurationError(ValueError):
     pass
 
 
-def script_path(config: dict[str, object]) -> Path:
+_AGENT_FIELDS = {"name", "harness", "model", "reasoning-level", "mode", "approval"}
+
+
+def _agent_string(value: object, field: str, *, model: bool = False) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(character.isspace() or not character.isprintable() for character in value)
+    ):
+        raise ValueError(f"{field} must be a nonempty string without whitespace or control characters")
+    if model and value.startswith("-"):
+        raise ValueError(f"{field} must not start with -")
+    return value
+
+
+def agent_definitions(value: list[object]) -> dict[str, AgentDefinition]:
+    """Validate the shared definitions and return them by their declared name."""
+    definitions: dict[str, AgentDefinition] = {}
+    for index, entry in enumerate(value):
+        field = f"settings.agents[{index}]"
+        if not isinstance(entry, dict) or set(entry) != {"agent"}:
+            raise ValueError(f"{field} must contain one agent mapping")
+        configuration = entry["agent"]
+        if not isinstance(configuration, dict) or not set(configuration) <= _AGENT_FIELDS:
+            raise ValueError(f"{field}.agent must be a valid agent mapping")
+
+        name = configuration.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{field}.agent.name must be a nonempty string")
+        if name in definitions:
+            raise ValueError(f"{field}.agent.name must be unique")
+
+        harness = configuration.get("harness")
+        if harness != "codex":
+            raise ValueError(f"{field}.agent.harness must be codex")
+
+        model = None
+        if "model" in configuration:
+            model = _agent_string(configuration["model"], f"{field}.agent.model", model=True)
+        reasoning_level = None
+        if "reasoning-level" in configuration:
+            reasoning_level = _agent_string(
+                configuration["reasoning-level"], f"{field}.agent.reasoning-level"
+            )
+        mode = configuration.get("mode")
+        if "mode" in configuration and mode != "fast":
+            raise ValueError(f"{field}.agent.mode must be fast")
+        approval = configuration.get("approval")
+        if "approval" in configuration and approval not in ("auto_review", "user"):
+            raise ValueError(f"{field}.agent.approval must be auto_review or user")
+
+        definitions[name] = AgentDefinition(
+            harness=harness,
+            model=model,
+            reasoning_level=reasoning_level,
+            mode=mode,
+            approval=approval,
+        )
+    return definitions
+
+
+def workflow_context(
+    settings: dict[str, object], cli_inputs: dict[str, str], workflow_path: Path,
+) -> RunContext:
+    """Build the context while separating shared agents from run settings."""
+    definitions = settings.copy()
+    declared_agents = definitions.get("agents")
+    shared_agents = None
+    if isinstance(declared_agents, list):
+        shared_agents = agent_definitions(declared_agents)
+        del definitions["agents"]
+    elif "agents" in definitions and not (
+        isinstance(declared_agents, str)
+        or (isinstance(declared_agents, dict) and declared_agents.get("type") in ("mandatory", "optional"))
+    ):
+        raise ValueError("settings.agents must be a shared agent list or a mandatory or optional input")
+    return RunContext(
+        cli_inputs=cli_inputs,
+        setting_definitions=definitions,
+        agent_definitions=shared_agents,
+        workflow_path=workflow_path,
+    )
+
+
+def script_path(config: dict[str, object], workflow_directory: Path) -> Path:
     value = config.get("script_path")
     if not isinstance(value, str) or not value.strip() or Path(value).is_absolute():
         raise StepConfigurationError(
-            "script_path must be a Python file path relative to the repository root"
+            "script_path must be a Python file path relative to the workflow directory"
         )
-    path = (PROJECT_ROOT / value).resolve()
-    if not path.is_relative_to(PROJECT_ROOT) or path.suffix != ".py" or not path.is_file():
-        raise StepConfigurationError("script_path does not point to a Python file in the repository")
+    path = (workflow_directory / value).resolve()
+    if not path.is_relative_to(workflow_directory) or path.suffix != ".py" or not path.is_file():
+        raise StepConfigurationError("script_path does not point to a Python file in the workflow directory")
     return path
 
 
@@ -84,13 +168,17 @@ def load_step(path: Path) -> WorkflowStep:
     return step
 
 
-def configured_step(step_type: str, config: dict[str, object]) -> WorkflowStep:
+def configured_step(step_type: str, config: dict[str, object], workflow_directory: Path) -> WorkflowStep:
     if "script_path" in config:
-        return load_step(script_path(config))
+        return load_step(script_path(config, workflow_directory))
     if step_type == "command_line_input":
         return CommandLineInputStep()
     if step_type == "interactive":
         from interactive import Step
+
+        return Step()
+    if step_type == "workflow_validation":
+        from workflow_validation import Step
 
         return Step()
     raise StepConfigurationError(f"type {step_type!r} requires a script_path")
@@ -198,22 +286,21 @@ def validate_workflow(
 
 
 def prepare_workflow(
-    path: Path, cli_inputs: dict[str, str], *, expected_hash: str | None = None
+    path: Path,
+    cli_inputs: dict[str, str],
+    *,
+    expected_hash: str | None = None,
+    verify_skills: bool = False,
 ) -> ValidatedWorkflow:
     config_path = path.resolve()
-    contents = config_path.read_bytes()
-    config_hash = hashlib.sha256(contents).hexdigest()
-    if expected_hash is not None and config_hash != expected_hash:
-        raise ValueError("Workflow YAML changed since the run started.")
+    contents, config_hash = read_workflow_file(config_path, expected_hash=expected_hash)
     workflow = parse_workflow_document(contents)
-    context = RunContext(
-        cli_inputs=cli_inputs, setting_definitions=workflow["settings"], workflow_path=config_path,
-    )
+    context = workflow_context(workflow["settings"], cli_inputs, config_path)
     steps = []
     input_steps: dict[str, list[int]] = {}
     legacy_settings_step = None
 
-    for reference in workflow["steps"]:
+    for position, reference in enumerate(workflow["steps"]):
         name = reference[1:]
         config = workflow.get(name)
         if not isinstance(config, dict):
@@ -221,9 +308,14 @@ def prepare_workflow(
         step_type = config.get("type")
         if not isinstance(step_type, str) or not step_type.strip():
             raise ValueError(f"step {name}: type must be a nonempty string")
+        if step_type == "workflow_validation":
+            if position != 0:
+                raise ValueError("workflow_validation must be the first declared step")
+            if set(config) != {"type"}:
+                raise ValueError("workflow_validation must use the built-in handler without configuration")
 
         try:
-            step = configured_step(step_type, config)
+            step = configured_step(step_type, config, config_path.parent)
             step.validate(context, config)
         except StepError as error:
             _, reason = StepError.diagnostic(error, context.setting_definitions)
@@ -237,6 +329,15 @@ def prepare_workflow(
         except (Exception, SystemExit) as error:
             raise ValueError(f"step {name}: script could not be loaded or validated") from error
 
+        try:
+            if step_type != "interactive" or "script_path" in config:
+                inputs, outputs = (), ()
+            else:
+                inputs = compile_step_items(config, "input")
+                outputs = compile_step_items(config, "output")
+        except ValueError as error:
+            raise ValueError(f"step {name}: {error}") from error
+
         names = config.get("input")
         if step_type == "command_line_input" and isinstance(names, list):
             for input_name in {item for item in names if isinstance(item, str)}:
@@ -245,12 +346,29 @@ def prepare_workflow(
             if legacy_settings_step is not None:
                 raise ValueError(f"step {name}: run settings are already configured in step {legacy_settings_step}")
             legacy_settings_step = name
-        steps.append(ConfiguredStep(name, config, step))
+        steps.append(ConfiguredStep(name, config, step, inputs, outputs))
+
+    validate_declared_inputs(steps)
 
     unknown = cli_inputs.keys() - input_steps.keys()
     if unknown:
         raise ValueError(f"unknown settings: {', '.join(sorted(unknown))}")
-    return ValidatedWorkflow(config_path, config_hash, configure_run_settings(context, steps, input_steps), steps)
+    context = configure_run_settings(context, steps, input_steps)
+    if verify_skills:
+        from codex_skills import ensure_available
+
+        for step in steps:
+            if step.config.get("type") == "interactive" and "script_path" not in step.config:
+                ensure_available(context, step.config, step.name)
+    return ValidatedWorkflow(config_path, config_hash, context, steps)
+
+
+def read_workflow_file(path: Path, *, expected_hash: str | None = None) -> tuple[bytes, str]:
+    contents = path.read_bytes()
+    config_hash = hashlib.sha256(contents).hexdigest()
+    if expected_hash is not None and config_hash != expected_hash:
+        raise ValueError("Workflow YAML changed since the run started.")
+    return contents, config_hash
 
 
 def parse_setting(argument: str) -> tuple[str, str]:

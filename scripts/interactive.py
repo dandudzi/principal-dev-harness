@@ -5,16 +5,41 @@ from __future__ import annotations
 import sys
 import json
 import os
+import re
+from collections.abc import Set
 from dataclasses import dataclass
 from pathlib import Path
 
-from workflow_step import InteractiveHandoff, RunContext, StepError, WorkflowStep
+from runtime import starter_resource
+from workflow_step import AgentDefinition, InteractiveHandoff, RunContext, StepError, WorkflowStep
+from workflow_io import (
+    WorkflowItem,
+    check_items_available,
+    compile_step_items,
+    item_description,
+    resolved_item_path,
+)
 
 
 @dataclass(frozen=True)
 class InteractiveFile:
     output: Path
     template: Path | None
+
+
+def required_skills(config: dict[str, object]) -> tuple[str, ...]:
+    """Validate and return the exact Codex skill names needed by a step."""
+    declared = config.get("skills", [])
+    if not isinstance(declared, list):
+        raise StepError("invalid_interactive_skills")
+    skills: list[str] = []
+    for name in declared:
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+            raise StepError("invalid_interactive_skills")
+        if name in skills:
+            raise StepError("invalid_interactive_skills")
+        skills.append(name)
+    return tuple(skills)
 
 
 def has_foreground_terminal() -> bool:
@@ -52,7 +77,9 @@ def configured_files(context: RunContext, config: dict[str, object]) -> tuple[In
         if not isinstance(declaration, dict) or set(declaration) != {"file"}:
             raise StepError("invalid_interactive_output", "output")
         file_config = declaration["file"]
-        if not isinstance(file_config, dict) or not {"name"} <= set(file_config) <= {"name", "template"}:
+        if not isinstance(file_config, dict) or set(file_config) not in (
+            {"name"}, {"name", "template"}, {"name", "template_resource"},
+        ):
             raise StepError("invalid_interactive_output", "output")
         output = _relative_file(file_config["name"], "output")
         template_value = file_config.get("template")
@@ -63,8 +90,14 @@ def configured_files(context: RunContext, config: dict[str, object]) -> tuple[In
         template_path = None
         if template is not None:
             template_path = (_workflow_directory(context) / template).resolve()
-            if not template_path.is_file():
-                raise StepError("interactive_template_missing", "template")
+        if "template_resource" in file_config:
+            name = file_config["template_resource"]
+            if name not in ("articulated_problem.md.template", "problem_definition.md.template"):
+                raise StepError("invalid_interactive_output", "template_resource")
+            # Keep workflow files created by the earlier starter valid.
+            template_path = starter_resource("articulated_problem.md.template")
+        if template_path is not None and not template_path.is_file():
+            raise StepError("interactive_template_missing", "template")
         files.append(InteractiveFile(output, template_path))
     return tuple(files)
 
@@ -74,7 +107,7 @@ def resolve_run_directory(context: RunContext) -> Path:
     if not isinstance(directory, str) or not directory.strip():
         raise StepError("invalid_run_directory", "dir")
     try:
-        run_directory = (Path.cwd() / directory).resolve()
+        run_directory = (_workflow_directory(context) / directory).resolve()
     except OSError as error:
         raise StepError("invalid_run_directory", "dir") from error
     return run_directory
@@ -99,18 +132,76 @@ def resolved_output_paths(context: RunContext, config: dict[str, object]) -> tup
     return tuple(resolved)
 
 
-def codex_command(context: RunContext, config: dict[str, object]) -> list[str]:
+def resolve_interactive_agent(context: RunContext, config: dict[str, object]) -> AgentDefinition:
+    """Resolve the Codex definition for a built-in interactive step."""
+    for option in ("model", "reasoning-level", "mode", "approval"):
+        if option in config:
+            raise StepError("invalid_interactive_agent_option", option)
+
+    if context.agent_definitions is None:
+        if config.get("harness") != "codex":
+            raise StepError("invalid_interactive_harness", "harness")
+        if config.get("agent", "default") != "default":
+            raise StepError("invalid_interactive_agent", "agent")
+        return AgentDefinition("codex")
+
+    if "harness" in config:
+        raise StepError("invalid_interactive_agent_option", "harness")
+    name = config.get("agent")
+    if not isinstance(name, str) or not name.strip():
+        raise StepError("missing_interactive_agent", "agent")
+    definition = context.agent_definitions.get(name)
+    if definition is None:
+        raise StepError("unknown_interactive_agent", "agent")
+    return definition
+
+
+def codex_command_prefix(context: RunContext, config: dict[str, object]) -> list[str]:
+    """Build the Codex options shared by foreground and App Server commands."""
+    agent = resolve_interactive_agent(context, config)
+    command = ["codex"]
+    if agent.model is not None:
+        command.extend(("--model", agent.model))
+    for key, value in (
+        ("model_reasoning_effort", agent.reasoning_level),
+        ("service_tier", agent.mode),
+        ("approvals_reviewer", agent.approval),
+    ):
+        if value is not None:
+            # Validated printable strings can use JSON's TOML-compatible escapes.
+            command.extend(("-c", f"{key}={json.dumps(value, ensure_ascii=False)}"))
+    return command
+
+
+def codex_command(
+    context: RunContext,
+    config: dict[str, object],
+    *,
+    accepted_missing: Set[tuple[str, str]] = frozenset(),
+) -> list[str]:
     """Build the foreground command after resolving every declared file."""
     prompt = config.get("initial_prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise StepError("invalid_interactive_prompt", "initial_prompt")
     files = resolved_output_paths(context, config)
-    instructions = [prompt]
+    inputs = compile_step_items(config, "input")
+    available = set(check_items_available(context, inputs))
+    instructions = [f"${name}" for name in required_skills(config)]
+    instructions.append(prompt)
+    for item in inputs:
+        path = resolved_item_path(context, item)
+        if item in available:
+            instructions.append(f"Input file: {json.dumps(str(path))}")
+        elif (item.type, item.key) in accepted_missing:
+            instructions.append(
+                f"Accepted missing input: {item_description(item)}. "
+                "It is unavailable; proceed without it."
+            )
     for configured in files:
         if configured.template is not None:
             instructions.append(f"Template file: {json.dumps(str(configured.template))}")
         instructions.append(f"Write output file: {json.dumps(str(configured.output))}")
-    return ["codex", "--", "\n".join(instructions)]
+    return [*codex_command_prefix(context, config), "--", "\n".join(instructions)]
 
 
 class Step(WorkflowStep):
@@ -119,14 +210,15 @@ class Step(WorkflowStep):
     yields_terminal = True
 
     def validate(self, context: RunContext, config: dict[str, object]) -> None:
-        if config.get("harness") != "codex":
-            raise StepError("invalid_interactive_harness", "harness")
-        agent = config.get("agent", "default")
-        if agent != "default":
-            raise StepError("invalid_interactive_agent", "agent")
+        resolve_interactive_agent(context, config)
         prompt = config.get("initial_prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise StepError("invalid_interactive_prompt", "initial_prompt")
+        required_skills(config)
+        try:
+            compile_step_items(config, "input")
+        except ValueError as error:
+            raise StepError("invalid_interactive_output", "input") from error
         configured_files(context, config)
 
     def run(self, context: RunContext, config: dict[str, object]) -> InteractiveHandoff:

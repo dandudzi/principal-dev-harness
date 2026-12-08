@@ -22,13 +22,19 @@ class ParseWorkflowTests(unittest.TestCase):
         result = self.run_parser(
             """\
 settings: {}
+workflow_validation: {type: workflow_validation}
 problem_definition:
   agent: default
   harness: codex
   skills: [grilling]
+  input:
+    - file: {name: articulated_problem.md}
+  output:
+    - file: {name: problem_definition.md}
 review:
   agent: default
 steps:
+  - $workflow_validation
   - $problem_definition
   - $review
 """
@@ -36,10 +42,19 @@ steps:
 
         self.assertEqual(result.returncode, 0, result.stderr)
         workflow = json.loads(result.stdout)
-        self.assertEqual(workflow["steps"], ["$problem_definition", "$review"])
+        self.assertEqual(
+            workflow["steps"], ["$workflow_validation", "$problem_definition", "$review"]
+        )
+        self.assertEqual(workflow["workflow_validation"], {"type": "workflow_validation"})
         self.assertEqual(
             workflow["problem_definition"],
-            {"agent": "default", "harness": "codex", "skills": ["grilling"]},
+            {
+                "agent": "default",
+                "harness": "codex",
+                "skills": ["grilling"],
+                "input": [{"file": {"name": "articulated_problem.md"}}],
+                "output": [{"file": {"name": "problem_definition.md"}}],
+            },
         )
 
     def test_parser_rejects_missing_or_invalid_steps(self):

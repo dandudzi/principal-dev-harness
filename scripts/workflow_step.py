@@ -24,7 +24,15 @@ class StepError(ValueError):
         "invalid_observation_reference": ("invalid_observation", "An observation reference needs a record type and ID."),
         "invalid_interactive_harness": ("invalid_interactive_harness", "harness must be codex"),
         "invalid_interactive_agent": ("invalid_interactive_agent", "agent must be default"),
+        "missing_interactive_agent": ("invalid_interactive_agent", "agent must name a declared shared agent"),
+        "unknown_interactive_agent": ("invalid_interactive_agent", "agent must name a declared shared agent"),
+        "invalid_interactive_agent_option": (
+            "invalid_interactive_agent_option", "{field} must be declared in settings.agents",
+        ),
         "invalid_interactive_prompt": ("invalid_interactive_prompt", "initial_prompt must be a nonempty string"),
+        "invalid_interactive_skills": (
+            "invalid_interactive_skills", "skills must be a list of unique skill names",
+        ),
         "invalid_interactive_output": ("invalid_interactive_output", "output must declare one or more valid files"),
         "interactive_template_missing": ("interactive_template_missing", "template does not name an existing file"),
         "invalid_run_directory": ("invalid_run_directory", "dir must be a valid run directory"),
@@ -50,7 +58,11 @@ class StepError(ValueError):
             return ""
 
         category, template = diagnostic
-        field = setting_name(self.field) or "the setting"
+        literal_interactive_fields = {"harness", "model", "reasoning-level", "mode", "approval"}
+        field = setting_name(self.field) or (
+            self.field if reason == "invalid_interactive_agent_option" and self.field in literal_interactive_fields
+            else "the setting"
+        )
         reference = setting_name(self.reference)
         return category, template.format(field=field, reference=f" {reference}" if reference else "")
 
@@ -99,6 +111,17 @@ class StepAgentSession:
 
 
 @dataclass(frozen=True)
+class AgentDefinition:
+    """The Codex options shared by interactive workflow steps."""
+
+    harness: str
+    model: str | None = None
+    reasoning_level: str | None = None
+    mode: str | None = None
+    approval: str | None = None
+
+
+@dataclass(frozen=True)
 class RunContext:
     cli_inputs: dict[str, str]
     setting_definitions: dict[str, object]
@@ -111,6 +134,7 @@ class RunContext:
     # files declared next to the YAML document.  It remains optional for old
     # external step scripts.
     workflow_path: Path | None = None
+    agent_definitions: dict[str, AgentDefinition] | None = None
 
 
 @dataclass(frozen=True)

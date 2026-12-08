@@ -8,16 +8,45 @@ from pathlib import Path
 class RunLockError(RuntimeError):
     """The runner could not acquire the run's local lock."""
 
+    def __init__(self, message: str, path: Path):
+        super().__init__(message)
+        self.path = path
+
+
+def _lock_path(database_path: Path, run_id: str, *, interactive: bool = False) -> Path:
+    directory = database_path.with_name(f".{database_path.name}.locks")
+    identifier = sha256(run_id.encode("utf-8")).hexdigest()
+    return directory / (f"interactive-{identifier}" if interactive else identifier)
+
+
+def run_is_active(database_path: Path, run_id: str) -> bool:
+    """Check both existing run locks without creating files."""
+    for path, lock in (
+        (_lock_path(database_path, run_id, interactive=True), fcntl.flock),
+        (_lock_path(database_path, run_id), fcntl.lockf),
+    ):
+        try:
+            handle = path.open("rb")
+        except FileNotFoundError:
+            continue
+        with handle:
+            try:
+                lock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno in (errno.EACCES, errno.EAGAIN):
+                    return True
+                raise
+    return False
+
 
 @contextmanager
 def lock_run(database_path: Path, run_id: str):
-    lock_directory = database_path.with_name(f".{database_path.name}.locks")
-    lock_name = sha256(run_id.encode("utf-8")).hexdigest()
+    path = _lock_path(database_path, run_id)
     try:
-        lock_directory.mkdir(mode=0o700, exist_ok=True)
-        handle = (lock_directory / lock_name).open("a")
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        handle = path.open("a")
     except OSError as error:
-        raise RunLockError("Could not open the workflow run lock.") from error
+        raise RunLockError("Could not open the workflow run lock.", path) from error
 
     # Keep the file in place so every process locks the same file.
     with handle:
@@ -25,8 +54,8 @@ def lock_run(database_path: Path, run_id: str):
             fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
             if error.errno in (errno.EACCES, errno.EAGAIN):
-                raise RunLockError("Workflow run is active.") from error
-            raise RunLockError("Could not acquire the workflow run lock.") from error
+                raise RunLockError("Workflow run is active.", path) from error
+            raise RunLockError("Could not acquire the workflow run lock.", path) from error
         yield
 
 
@@ -36,19 +65,18 @@ def guard_interactive_run(database_path: Path, run_id: str):
 
     Codex inherits this separate flock so the run stays guarded if the launcher exits.
     """
-    lock_directory = database_path.with_name(f".{database_path.name}.locks")
-    lock_name = sha256(run_id.encode("utf-8")).hexdigest()
+    path = _lock_path(database_path, run_id, interactive=True)
     try:
-        lock_directory.mkdir(mode=0o700, exist_ok=True)
-        handle = (lock_directory / f"interactive-{lock_name}").open("a")
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        handle = path.open("a")
     except OSError as error:
-        raise RunLockError("Could not open the interactive workflow lock.") from error
+        raise RunLockError("Could not open the interactive workflow lock.", path) from error
 
     with handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
             if error.errno in (errno.EACCES, errno.EAGAIN):
-                raise RunLockError("Interactive workflow run is active.") from error
-            raise RunLockError("Could not acquire the interactive workflow lock.") from error
+                raise RunLockError("Interactive workflow run is active.", path) from error
+            raise RunLockError("Could not acquire the interactive workflow lock.", path) from error
         yield handle

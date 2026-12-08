@@ -15,6 +15,7 @@ class MigrationTests(unittest.TestCase):
         shutil.copytree(scripts, self.root / "scripts")
         self.migrations = self.root / "scripts" / "migrations"
         self.migrations.mkdir(exist_ok=True)
+        self.database_path = self.root / ".harness" / "db.sqlite3"
         self.command = [sys.executable, "scripts/setup.py"]
 
     def test_setup_applies_migrations_in_numeric_order_once(self):
@@ -28,13 +29,13 @@ class MigrationTests(unittest.TestCase):
         subprocess.run(self.command, cwd=self.root, check=True)
         subprocess.run(self.command, cwd=self.root, check=True)
 
-        with closing(sqlite3.connect(self.root / "db.sqlite3")) as database:
+        with closing(sqlite3.connect(self.database_path)) as database:
             rows = database.execute("SELECT version FROM migration_probe").fetchall()
         self.assertEqual(rows, [(10,)])
 
     def test_failed_migration_rolls_back_pending_changes(self):
         subprocess.run(self.command, cwd=self.root, check=True)
-        with closing(sqlite3.connect(self.root / "db.sqlite3")) as database:
+        with closing(sqlite3.connect(self.database_path)) as database:
             (applied_version,) = database.execute("PRAGMA user_version").fetchone()
         (self.migrations / f"{applied_version + 1:04d}_migration.sql").write_text(
             "CREATE TABLE migration_probe (version INTEGER);", encoding="utf-8"
@@ -47,7 +48,7 @@ class MigrationTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no such table: missing_table", result.stderr)
-        with closing(sqlite3.connect(self.root / "db.sqlite3")) as database:
+        with closing(sqlite3.connect(self.database_path)) as database:
             version = database.execute("PRAGMA user_version").fetchone()
             probe = database.execute(
                 "SELECT name FROM sqlite_schema WHERE name = 'migration_probe'"
@@ -56,7 +57,8 @@ class MigrationTests(unittest.TestCase):
         self.assertIsNone(probe)
 
     def migrate_to_version_two(self):
-        database_path = self.root / "db.sqlite3"
+        database_path = self.database_path
+        database_path.parent.mkdir()
         with closing(sqlite3.connect(database_path, autocommit=True)) as database:
             database.execute("PRAGMA foreign_keys = ON")
             for version in (1, 2):
@@ -108,7 +110,7 @@ class MigrationTests(unittest.TestCase):
                 """
             ).fetchall()
 
-        self.assertEqual(version, (5,))
+        self.assertEqual(version, (8,))
         self.assertEqual(settings, [("legacy-run", '{"work": "review"}')])
         self.assertEqual(steps, [("review", "4", "old-hash")])
         self.assertEqual(
@@ -194,7 +196,7 @@ class MigrationTests(unittest.TestCase):
                 "SELECT attempt FROM worklog WHERE origin_id IS NULL"
             ).fetchall()
 
-        self.assertEqual(version, (5,))
+        self.assertEqual(version, (8,))
         self.assertEqual(runs, [("run-1", "running")])
         self.assertEqual(attempts, [(1,)])
 
@@ -259,8 +261,47 @@ class MigrationTests(unittest.TestCase):
                     """
                 )
 
-        self.assertEqual(version, (5,))
+        self.assertEqual(version, (8,))
         self.assertEqual(preserved, [("v4-run", 1, 1, "running")])
+
+    def test_next_migration_preserves_old_history_with_an_unknown_harness_version(self):
+        database_path = self.migrate_to_version_two()
+        with closing(sqlite3.connect(database_path, autocommit=True)) as database:
+            for version in (3, 4, 5):
+                migration = self.migrations / f"{version:04d}_migration.sql"
+                database.executescript(migration.read_text(encoding="utf-8"))
+            database.execute("PRAGMA user_version = 5")
+            database.execute(
+                """
+                INSERT INTO workflow_run
+                (run_id, config_path, config_hash, step_count, started_at, finished_at, status)
+                VALUES ('old-run', 'workflow.yml', 'old-hash', 0, '2026-01-01T00:00:00Z',
+                        '2026-01-01T00:00:01Z', 'succeeded')
+                """
+            )
+
+        subprocess.run(self.command, cwd=self.root, check=True)
+
+        with closing(sqlite3.connect(database_path)) as database:
+            version = database.execute("PRAGMA user_version").fetchone()
+            history = database.execute(
+                "SELECT run_id, config_hash, harness_version FROM workflow_run"
+            ).fetchall()
+        self.assertEqual(version, (8,))
+        self.assertEqual(history, [("old-run", "old-hash", None)])
+
+    def test_newer_database_schema_fails_without_changing_saved_state(self):
+        subprocess.run(self.command, cwd=self.root, check=True)
+        database_path = self.database_path
+        with closing(sqlite3.connect(database_path, autocommit=True)) as database:
+            database.execute("PRAGMA user_version = 9")
+        before = database_path.read_bytes()
+
+        result = subprocess.run(self.command, cwd=self.root, capture_output=True, text=True)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("newer", result.stderr.lower())
+        self.assertEqual(database_path.read_bytes(), before)
 
     def test_migration_rejects_duplicate_runner_start_or_terminal_outcome_per_attempt(self):
         database_path = self.migrate_to_version_two()
