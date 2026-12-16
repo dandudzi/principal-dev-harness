@@ -9,6 +9,7 @@ from pathlib import Path
 from time import monotonic_ns
 from uuid import uuid4
 
+from agent_harness import agent_tool_name
 from database import (
     DATABASE_PATH,
     RunOutcomeWriteError,
@@ -196,6 +197,8 @@ def run_steps(
                 status, error_category = "failed", "step_failed"
 
             if handoff_context is not None:
+                from interactive import interactive_agent_harness
+
                 # This write is intentionally outside the broad step-error
                 # handler.  A persistence failure must not become a false
                 # script failure with a dangling ready handoff.
@@ -204,7 +207,8 @@ def run_steps(
                     run_id, step.name, index, utc_timestamp(),
                     interactive_launch_id=launch_id,
                 )
-                LOGGER.info("%s waiting for terminal Codex session", position)
+                tool = agent_tool_name(interactive_agent_harness(handoff_context, step.config))
+                LOGGER.info("%s waiting for terminal %s session", position, tool)
                 return InteractiveLaunchRequested(run_id, launch_id)
 
             duration_ns = monotonic_ns() - started
@@ -264,7 +268,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     try:
-        workflow = prepare_workflow(arguments.workflow_file, dict(arguments.set), verify_skills=True)
+        workflow = prepare_workflow(arguments.workflow_file, dict(arguments.set), verify_agents=True)
         setup()
         raise SystemExit(run_workflow(workflow, print_run_id=bool(arguments.set)))
     except OSError:

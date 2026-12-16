@@ -3,6 +3,7 @@ import json
 import sqlite3
 from datetime import UTC, datetime
 
+from agent_harness import agent_tool_name
 from database import UnsupportedSchema, read_run_history
 
 
@@ -31,25 +32,50 @@ def _history_time(timestamp: str) -> tuple[bool, datetime]:
 def _format_diagnostic(entry: dict) -> str:
     stage = entry["stage"]
     result = entry["result"]
-    if stage == "codex_exit":
+    harness = entry.get("agent_harness")
+    agent = agent_tool_name(harness)
+    if stage in {"codex_exit", "agent_exit"}:
         if entry["exit_code"] is None:
-            return f"Codex could not start ({result})."
-        return f"Codex exited with code {entry['exit_code']}."
+            return f"{agent} could not start ({result})."
+        return f"{agent} exited with code {entry['exit_code']}."
+    if stage == "agent_session_created":
+        session_id = entry.get("agent_session_id")
+        if session_id is not None:
+            return f"{agent} session created: {session_id}."
+        return f"{agent} session created."
+    if stage == "agent_started":
+        return f"{agent} started."
+    if stage == "exit_saved":
+        return f"{agent_tool_name(harness or 'codex')} result saved."
     if stage == "resume_started":
         return f"{result.capitalize()} resume started."
-    if stage in {"launch_blocked", "resume_blocked"}:
+    if stage in {"agent_launch_blocked", "launch_blocked", "resume_blocked"}:
         message = f"Continuation stopped: {result}"
         if entry["lock_path"] is not None:
             message += f" Lock: {entry['lock_path']}; requesting PID: {entry['process_id']}"
-            if entry["codex_pid"] is not None:
-                message += f"; Codex PID: {entry['codex_pid']}"
+            if entry.get("agent_pid") is not None:
+                message += f"; {agent} PID: {entry['agent_pid']}"
         return message
     return {
         "codex_started": "Codex started.",
-        "exit_saved": "Codex result saved.",
         "resume_locks_acquired": "Resume acquired the workflow locks.",
         "step_outcome_saved": "Interactive step outcome saved.",
     }.get(stage, f"{stage}: {result}")
+
+
+def _agent_for_handoff(history) -> str | None:
+    """Return only the harness recorded for this exact handoff attempt."""
+    if history.handoff is None:
+        return None
+    for entry in reversed(history.diagnostics):
+        if (
+            entry.get("step_index") == history.handoff.execution.step_index
+            and entry.get("attempt") == history.handoff.execution.attempt
+        ):
+            harness = entry.get("agent_harness")
+            if harness is not None:
+                return agent_tool_name(harness)
+    return None
 
 
 def main() -> None:
@@ -87,7 +113,8 @@ def main() -> None:
         print(f"Interactive handoff: {history.handoff.phase}")
         if history.handoff.phase == "exited":
             saved_exit = history.handoff.launch_error or f"exit code {history.handoff.exit_code}"
-            print(f"Saved Codex result: {saved_exit}")
+            agent = _agent_for_handoff(history) or "agent"
+            print(f"Saved {agent} result: {saved_exit}")
     entries = [
         (step["changed_at"], 0, step["id"], "step", step)
         for step in history.steps
@@ -100,6 +127,7 @@ def main() -> None:
         (entry["occurred_at"], 2, entry["id"], "diagnostic", entry)
         for entry in history.diagnostics
     )
+    displayed_sessions = set()
     for _, _, _, kind, entry in sorted(entries, key=lambda row: (_history_time(row[0]), row[1], row[2])):
         if kind == "accepted":
             print(
@@ -108,10 +136,14 @@ def main() -> None:
             )
             continue
         if kind == "diagnostic":
-            print(
-                f"[{entry['occurred_at']}] [step {entry['step_index']}, attempt {entry['attempt']}] "
-                f"{_format_diagnostic(entry)}"
-            )
+            message = _format_diagnostic(entry)
+            if session_id := entry.get("agent_session_id"):
+                session = (entry["step_index"], entry["attempt"], session_id)
+                if session not in displayed_sessions:
+                    displayed_sessions.add(session)
+                    if entry["stage"] != "agent_session_created":
+                        message += f" {agent_tool_name(entry.get('agent_harness'))} session: {session_id}."
+            print(f"[{entry['occurred_at']}] [step {entry['step_index']}, attempt {entry['attempt']}] {message}")
             continue
         step = entry
         position = _format_value(step['step_index'])

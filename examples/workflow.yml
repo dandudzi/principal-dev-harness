@@ -12,6 +12,11 @@ settings:
         reasoning-level: high
         mode: fast
         approval: auto_review
+    - agent:
+        name: kimi
+        harness: opencode
+        model: opencode-go/kimi-k3.1-pro
+        reasoning-level: high
 
 work_settings:
   type: command_line_input
@@ -21,7 +26,7 @@ work_settings:
 
 articulate_problem:
   type: interactive
-  agent: default
+  agent: kimi
   initial_prompt: "Work with user to create well structure problem definition that will be solved in next steps. You are not supposed to start resolving problem or finding soluition for it. Your job is to create well defined problem definition that will be used by other agents."
   output:
     - file:

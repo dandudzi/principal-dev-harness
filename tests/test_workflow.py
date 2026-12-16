@@ -1,4 +1,5 @@
 import json
+import os
 import shlex
 import signal
 import shutil
@@ -11,6 +12,8 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
+
+from agent_fixtures import install_codex_fixture
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -98,10 +101,11 @@ class WorkflowTestCase(unittest.TestCase):
     def write_workflow(self, contents, path="workflow.yml"):
         (self.root / path).write_text(contents, encoding="utf-8")
 
-    def run_script(self, *arguments, script="main", answers="", cwd=None):
+    def run_script(self, *arguments, script="main", answers="", cwd=None, environment=None):
         return subprocess.run(
             [sys.executable, str(self.root / "scripts" / f"{script}.py"), *arguments],
             cwd=cwd or self.root,
+            env={**os.environ, **environment} if environment is not None else None,
             input=answers,
             capture_output=True,
             text=True,
@@ -456,10 +460,12 @@ steps: [$stop]
         shutil.copytree(PROJECT / "examples", self.root / "examples")
         starter = (PROJECT / "examples" / "workflow.yml").read_text(encoding="utf-8")
         self.write_workflow(starter.replace("  skills:\n    - grilling\n", ""))
+        codex = install_codex_fixture(self.root / "bin", "pass\n")
 
         result = subprocess.run(
             ["./harness", "--set", "work-name=launcher"],
             cwd=self.root, input="", capture_output=True, text=True,
+            env={**os.environ, "PATH": os.pathsep.join((str(codex.parent), os.environ["PATH"]))},
         )
 
         self.assertEqual(result.returncode, 130, result.stderr)

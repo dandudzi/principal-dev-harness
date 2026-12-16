@@ -8,6 +8,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from string import Formatter
 
+from agent_harness import check_agent_requirements, validate_agent_options
 from command_line_input import BuiltInStep as CommandLineInputStep, resolve_setting
 from parse_workflow import parse_workflow_document
 from workflow_io import WorkflowItem, compile_step_items, validate_declared_inputs
@@ -68,8 +69,8 @@ def agent_definitions(value: list[object]) -> dict[str, AgentDefinition]:
             raise ValueError(f"{field}.agent.name must be unique")
 
         harness = configuration.get("harness")
-        if harness != "codex":
-            raise ValueError(f"{field}.agent.harness must be codex")
+        if harness not in ("codex", "opencode"):
+            raise ValueError(f"{field}.agent.harness must be codex or opencode")
 
         model = None
         if "model" in configuration:
@@ -86,13 +87,18 @@ def agent_definitions(value: list[object]) -> dict[str, AgentDefinition]:
         if "approval" in configuration and approval not in ("auto_review", "user"):
             raise ValueError(f"{field}.agent.approval must be auto_review or user")
 
-        definitions[name] = AgentDefinition(
+        agent = AgentDefinition(
             harness=harness,
             model=model,
             reasoning_level=reasoning_level,
             mode=mode,
             approval=approval,
         )
+        try:
+            validate_agent_options(agent)
+        except ValueError as error:
+            raise ValueError(f"{field}.agent {name!r}: {error}") from error
+        definitions[name] = agent
     return definitions
 
 
@@ -290,7 +296,7 @@ def prepare_workflow(
     cli_inputs: dict[str, str],
     *,
     expected_hash: str | None = None,
-    verify_skills: bool = False,
+    verify_agents: bool = False,
 ) -> ValidatedWorkflow:
     config_path = path.resolve()
     contents, config_hash = read_workflow_file(config_path, expected_hash=expected_hash)
@@ -354,12 +360,16 @@ def prepare_workflow(
     if unknown:
         raise ValueError(f"unknown settings: {', '.join(sorted(unknown))}")
     context = configure_run_settings(context, steps, input_steps)
-    if verify_skills:
-        from codex_skills import ensure_available
+    if verify_agents:
+        from interactive import required_skills, resolve_interactive_agent
 
+        cwd = Path.cwd().resolve()
         for step in steps:
             if step.config.get("type") == "interactive" and "script_path" not in step.config:
-                ensure_available(context, step.config, step.name)
+                check_agent_requirements(
+                    resolve_interactive_agent(context, step.config), name=step.config.get("agent", "default"),
+                    step=step.name, skills=required_skills(step.config), cwd=cwd,
+                )
     return ValidatedWorkflow(config_path, config_hash, context, steps)
 
 

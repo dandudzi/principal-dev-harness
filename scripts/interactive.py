@@ -1,4 +1,4 @@
-"""Built-in interactive Codex workflow step."""
+"""Built-in interactive workflow step."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from collections.abc import Set
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent_harness import skill_instructions
+from codex_skills import codex_command_prefix as codex_arguments
 from runtime import starter_resource
 from workflow_step import AgentDefinition, InteractiveHandoff, RunContext, StepError, WorkflowStep
 from workflow_io import (
@@ -28,7 +30,7 @@ class InteractiveFile:
 
 
 def required_skills(config: dict[str, object]) -> tuple[str, ...]:
-    """Validate and return the exact Codex skill names needed by a step."""
+    """Validate and return the exact skill names needed by a step."""
     declared = config.get("skills", [])
     if not isinstance(declared, list):
         raise StepError("invalid_interactive_skills")
@@ -133,7 +135,7 @@ def resolved_output_paths(context: RunContext, config: dict[str, object]) -> tup
 
 
 def resolve_interactive_agent(context: RunContext, config: dict[str, object]) -> AgentDefinition:
-    """Resolve the Codex definition for a built-in interactive step."""
+    """Resolve the agent definition for a built-in interactive step."""
     for option in ("model", "reasoning-level", "mode", "approval"):
         if option in config:
             raise StepError("invalid_interactive_agent_option", option)
@@ -156,21 +158,10 @@ def resolve_interactive_agent(context: RunContext, config: dict[str, object]) ->
     return definition
 
 
-def codex_command_prefix(context: RunContext, config: dict[str, object]) -> list[str]:
-    """Build the Codex options shared by foreground and App Server commands."""
-    agent = resolve_interactive_agent(context, config)
-    command = ["codex"]
-    if agent.model is not None:
-        command.extend(("--model", agent.model))
-    for key, value in (
-        ("model_reasoning_effort", agent.reasoning_level),
-        ("service_tier", agent.mode),
-        ("approvals_reviewer", agent.approval),
-    ):
-        if value is not None:
-            # Validated printable strings can use JSON's TOML-compatible escapes.
-            command.extend(("-c", f"{key}={json.dumps(value, ensure_ascii=False)}"))
-    return command
+def interactive_agent_harness(context: RunContext, config: dict[str, object]) -> str:
+    if "script_path" in config:
+        return "codex"
+    return resolve_interactive_agent(context, config).harness
 
 
 def codex_command(
@@ -179,14 +170,30 @@ def codex_command(
     *,
     accepted_missing: Set[tuple[str, str]] = frozenset(),
 ) -> list[str]:
-    """Build the foreground command after resolving every declared file."""
+    """Build a Codex command with the shared interactive prompt."""
+    agent = resolve_interactive_agent(context, config)
+    if agent.harness != "codex":
+        raise StepError("invalid_interactive_harness", "harness")
+    prompt = interactive_prompt(context, config, agent, required_skills(config), accepted_missing=accepted_missing)
+    return [*codex_arguments(agent), "--", prompt]
+
+
+def interactive_prompt(
+    context: RunContext,
+    config: dict[str, object],
+    agent: AgentDefinition,
+    skills: tuple[str, ...],
+    *,
+    accepted_missing: Set[tuple[str, str]] = frozenset(),
+) -> str:
+    """Build the agent prompt after resolving every declared file."""
     prompt = config.get("initial_prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise StepError("invalid_interactive_prompt", "initial_prompt")
     files = resolved_output_paths(context, config)
     inputs = compile_step_items(config, "input")
     available = set(check_items_available(context, inputs))
-    instructions = [f"${name}" for name in required_skills(config)]
+    instructions = list(skill_instructions(agent, skills))
     instructions.append(prompt)
     for item in inputs:
         path = resolved_item_path(context, item)
@@ -201,11 +208,11 @@ def codex_command(
         if configured.template is not None:
             instructions.append(f"Template file: {json.dumps(str(configured.template))}")
         instructions.append(f"Write output file: {json.dumps(str(configured.output))}")
-    return [*codex_command_prefix(context, config), "--", "\n".join(instructions)]
+    return "\n".join(instructions)
 
 
 class Step(WorkflowStep):
-    """Prepare a durable handoff for a foreground Codex process."""
+    """Prepare a durable handoff for a foreground agent process."""
 
     yields_terminal = True
 

@@ -88,6 +88,15 @@ if 'app-server' in sys.argv[1:]:
                 'jsonrpc': '2.0', 'id': request['id'], 'result': {},
             }), flush=True)
             continue
+        if request['method'] == 'config/read':
+            print(json.dumps({'id': request['id'], 'result': {'config': {}}}), flush=True)
+            continue
+        if request['method'] == 'model/list':
+            print(json.dumps({'id': request['id'], 'result': {'data': [{
+                'id': 'gpt-6.2-sol', 'model': 'gpt-6.2-sol', 'isDefault': True,
+                'supportedReasoningEfforts': [{'reasoningEffort': 'high'}],
+            }]}}), flush=True)
+            continue
         if request['method'] != 'skills/list':
             continue
         if os.environ.get('CODEX_SKILLS') == 'malformed':
@@ -135,7 +144,7 @@ if mode == 'remove_articulated_before_consumer' and any(path.endswith('articulat
     ready.touch()
     while not release.exists():
         time.sleep(0.01)
-""")
+""", custom_metadata=True)
 
     def codex_environment(self, **extra):
         log = self.root / "codex.jsonl"

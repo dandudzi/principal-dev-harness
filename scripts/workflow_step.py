@@ -112,7 +112,7 @@ class StepAgentSession:
 
 @dataclass(frozen=True)
 class AgentDefinition:
-    """The Codex options shared by interactive workflow steps."""
+    """The named agent options shared by interactive workflow steps."""
 
     harness: str
     model: str | None = None

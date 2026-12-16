@@ -594,11 +594,20 @@ def record_run_diagnostic(
     execution: StepExecution | None = None,
     launch_id: str | None = None,
     codex_pid: int | None = None,
+    agent_harness: str | None = None,
+    agent_pid: int | None = None,
+    agent_session_id: str | None = None,
     exit_code: int | None = None,
     lock_path: Path | None = None,
 ) -> None:
     """Append a checkpoint without taking a workflow lock or delaying recovery."""
     occurred_at = datetime.now(UTC).isoformat()
+    diagnostic_agent_pid = agent_pid if agent_pid is not None else codex_pid
+    diagnostic_agent_harness = agent_harness
+    if diagnostic_agent_harness is None and (
+        codex_pid is not None or stage in {"codex_started", "codex_exit"}
+    ):
+        diagnostic_agent_harness = "codex"
     uri = f"{DATABASE_PATH.as_uri()}?mode=rw"
     try:
         with closing(sqlite3.connect(uri, uri=True, autocommit=True, timeout=0.1)) as database:
@@ -637,29 +646,73 @@ def record_run_diagnostic(
                     )), ?, ?)
                     """,
                     (run_id, step_index, attempt, occurred_at, stage, result,
-                     os.getpid(), codex_pid, run_id, step_index, attempt,
+                     os.getpid(), diagnostic_agent_pid, run_id, step_index, attempt,
                      exit_code, str(lock_path) if lock_path is not None else None),
                 )
             else:
-                database.execute(
-                    """
-                    INSERT INTO worklog (
-                        run_id, changed_at, step_index, attempt, record_kind,
-                        diagnostic_stage, diagnostic_result, diagnostic_process_id,
-                        diagnostic_codex_pid, diagnostic_exit_code, diagnostic_lock_path
+                worklog_columns = {
+                    row[1] for row in database.execute("PRAGMA table_info(worklog)")
+                }
+                if "diagnostic_agent_pid" in worklog_columns:
+                    database.execute(
+                        """
+                        INSERT INTO worklog (
+                            run_id, changed_at, step_index, attempt, record_kind,
+                            diagnostic_stage, diagnostic_result, diagnostic_process_id,
+                            diagnostic_agent_harness, diagnostic_agent_pid, diagnostic_agent_session_id,
+                            diagnostic_exit_code, diagnostic_lock_path
+                        )
+                        VALUES (?, ?, ?, ?, 'handoff_diagnostic', ?, ?, ?,
+                                COALESCE(?, (
+                                    SELECT diagnostic_agent_harness FROM worklog
+                                    WHERE run_id = ? AND step_index = ? AND attempt = ?
+                                      AND record_kind = 'handoff_diagnostic'
+                                      AND diagnostic_agent_harness IS NOT NULL
+                                    ORDER BY id DESC LIMIT 1
+                                )),
+                                COALESCE(?, (
+                                    SELECT diagnostic_agent_pid FROM worklog
+                                    WHERE run_id = ? AND step_index = ? AND attempt = ?
+                                      AND record_kind = 'handoff_diagnostic'
+                                      AND diagnostic_agent_pid IS NOT NULL
+                                    ORDER BY id DESC LIMIT 1
+                                )),
+                                COALESCE(?, (
+                                    SELECT diagnostic_agent_session_id FROM worklog
+                                    WHERE run_id = ? AND step_index = ? AND attempt = ?
+                                      AND record_kind = 'handoff_diagnostic'
+                                      AND diagnostic_agent_session_id IS NOT NULL
+                                    ORDER BY id DESC LIMIT 1
+                                )), ?, ?)
+                        """,
+                        (
+                            run_id, occurred_at, step_index, attempt, stage, result, os.getpid(),
+                            diagnostic_agent_harness, run_id, step_index, attempt,
+                            diagnostic_agent_pid, run_id, step_index, attempt,
+                            agent_session_id, run_id, step_index, attempt,
+                            exit_code, str(lock_path) if lock_path is not None else None,
+                        ),
                     )
-                    VALUES (?, ?, ?, ?, 'handoff_diagnostic', ?, ?, ?, COALESCE(?, (
-                        SELECT diagnostic_codex_pid FROM worklog
-                        WHERE run_id = ? AND step_index = ? AND attempt = ?
-                          AND record_kind = 'handoff_diagnostic'
-                          AND diagnostic_codex_pid IS NOT NULL
-                        ORDER BY id DESC LIMIT 1
-                    )), ?, ?)
-                    """,
-                    (run_id, occurred_at, step_index, attempt, stage, result,
-                     os.getpid(), codex_pid, run_id, step_index, attempt,
-                     exit_code, str(lock_path) if lock_path is not None else None),
-                )
+                else:
+                    database.execute(
+                        """
+                        INSERT INTO worklog (
+                            run_id, changed_at, step_index, attempt, record_kind,
+                            diagnostic_stage, diagnostic_result, diagnostic_process_id,
+                            diagnostic_codex_pid, diagnostic_exit_code, diagnostic_lock_path
+                        )
+                        VALUES (?, ?, ?, ?, 'handoff_diagnostic', ?, ?, ?, COALESCE(?, (
+                            SELECT diagnostic_codex_pid FROM worklog
+                            WHERE run_id = ? AND step_index = ? AND attempt = ?
+                              AND record_kind = 'handoff_diagnostic'
+                              AND diagnostic_codex_pid IS NOT NULL
+                            ORDER BY id DESC LIMIT 1
+                        )), ?, ?)
+                        """,
+                        (run_id, occurred_at, step_index, attempt, stage, result,
+                         os.getpid(), diagnostic_agent_pid, run_id, step_index, attempt,
+                         exit_code, str(lock_path) if lock_path is not None else None),
+                    )
     except sqlite3.Error:
         # Older databases and write contention can both prevent diagnostics.
         # The workflow operation or its original error takes precedence.
@@ -1667,20 +1720,52 @@ def read_run_history(run_id: str) -> RunHistory | None:
                 )
             diagnostics = ()
             if "run_diagnostic" in tables:
+                diagnostic_columns = {
+                    row[1] for row in database.execute("PRAGMA table_info(run_diagnostic)")
+                }
+                agent_harness_column = (
+                    "agent_harness"
+                    if "agent_harness" in diagnostic_columns
+                    else "CASE WHEN stage IN ('codex_started', 'codex_exit') OR codex_pid IS NOT NULL "
+                    "THEN 'codex' END"
+                )
+                agent_pid_column = "agent_pid" if "agent_pid" in diagnostic_columns else "codex_pid"
+                agent_session_column = (
+                    "agent_session_id" if "agent_session_id" in diagnostic_columns else "NULL"
+                )
                 diagnostics = tuple({"id": row["id"], "record_kind": "handoff_diagnostic", **dict(row)} for row in database.execute(
-                    """
+                    f"""
                     SELECT id, step_index, attempt, occurred_at, stage, result, process_id,
-                           codex_pid, exit_code, lock_path
+                           {agent_harness_column} AS agent_harness,
+                           {agent_pid_column} AS agent_pid, {agent_pid_column} AS codex_pid,
+                           {agent_session_column} AS agent_session_id, exit_code, lock_path
                     FROM run_diagnostic WHERE run_id = ? ORDER BY occurred_at, id
                     """,
                     (run_id,),
                 ))
             elif "record_kind" in worklog_columns:
+                agent_harness_column = (
+                    "diagnostic_agent_harness"
+                    if "diagnostic_agent_harness" in worklog_columns
+                    else "CASE WHEN diagnostic_stage IN ('codex_started', 'codex_exit') "
+                    "OR diagnostic_codex_pid IS NOT NULL THEN 'codex' END"
+                )
+                agent_pid_column = (
+                    "diagnostic_agent_pid"
+                    if "diagnostic_agent_pid" in worklog_columns else "diagnostic_codex_pid"
+                )
+                agent_session_column = (
+                    "diagnostic_agent_session_id"
+                    if "diagnostic_agent_session_id" in worklog_columns else "NULL"
+                )
                 diagnostics = tuple(dict(row) for row in database.execute(
-                    """
+                    f"""
                     SELECT id, record_kind, changed_at AS occurred_at, step_index, attempt,
                            diagnostic_stage AS stage, diagnostic_result AS result,
-                           diagnostic_process_id AS process_id, diagnostic_codex_pid AS codex_pid,
+                           diagnostic_process_id AS process_id,
+                           {agent_harness_column} AS agent_harness,
+                           {agent_pid_column} AS agent_pid, {agent_pid_column} AS codex_pid,
+                           {agent_session_column} AS agent_session_id,
                            diagnostic_exit_code AS exit_code, diagnostic_lock_path AS lock_path
                     FROM worklog
                     WHERE run_id = ? AND record_kind = 'handoff_diagnostic'

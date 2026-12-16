@@ -118,16 +118,71 @@ class WorklogStorageTests(unittest.TestCase):
         with closing(sqlite3.connect(database_path)) as connection:
             version = connection.execute("PRAGMA user_version").fetchone()
             row = connection.execute(
-                "SELECT record_kind, diagnostic_source_id, diagnostic_stage, diagnostic_result, "
-                "diagnostic_process_id, diagnostic_codex_pid, diagnostic_exit_code, diagnostic_lock_path "
+                "SELECT id, record_kind, diagnostic_source_id, diagnostic_stage, diagnostic_result, "
+                "diagnostic_process_id, diagnostic_agent_harness, diagnostic_agent_pid, "
+                "diagnostic_exit_code, diagnostic_lock_path "
                 "FROM worklog WHERE record_kind = 'handoff_diagnostic'"
             ).fetchone()
             old_table = connection.execute(
                 "SELECT name FROM sqlite_master WHERE name = 'run_diagnostic'"
             ).fetchone()
-        self.assertEqual(version, (8,))
-        self.assertEqual(row, ("handoff_diagnostic", 31, "codex_exit", "observed", 20, 21, 0, "/tmp/lock"))
+        self.assertEqual(version, (9,))
+        self.assertEqual(
+            row,
+            (42, "handoff_diagnostic", 31, "codex_exit", "observed", 20, "codex", 21, 0, "/tmp/lock"),
+        )
         self.assertIsNone(old_table)
+
+    def test_diagnostics_keep_agent_sessions_with_their_attempts(self):
+        self.create_run(step_count=1)
+        first_attempt = self.database.StepExecution("run-1", 1, 1, "1", "hash", 1)
+        second_attempt = self.database.StepExecution("run-1", 1, 1, "1", "hash", 2)
+
+        self.database.record_run_diagnostic(
+            "run-1", "agent_session_created", "created", execution=first_attempt,
+            agent_harness="opencode", agent_pid=101, agent_session_id="session-one",
+        )
+        self.database.record_run_diagnostic(
+            "run-1", "agent_exit", "observed", execution=first_attempt, exit_code=0,
+        )
+        self.database.record_run_diagnostic(
+            "run-1", "agent_session_created", "created", execution=second_attempt,
+            agent_harness="opencode", agent_pid=102, agent_session_id="session-two",
+        )
+        codex_attempt = self.database.StepExecution("run-1", 1, 1, "1", "hash", 3)
+        self.database.record_run_diagnostic(
+            "run-1", "codex_started", "started", execution=codex_attempt, codex_pid=103,
+        )
+
+        with closing(sqlite3.connect(self.database.DATABASE_PATH)) as connection:
+            rows = connection.execute(
+                "SELECT attempt, diagnostic_agent_harness, diagnostic_agent_pid, "
+                "diagnostic_agent_session_id FROM worklog "
+                "WHERE record_kind = 'handoff_diagnostic' ORDER BY id"
+            ).fetchall()
+
+        self.assertEqual(
+            rows,
+            [
+                (1, "opencode", 101, "session-one"),
+                (1, "opencode", 101, "session-one"),
+                (2, "opencode", 102, "session-two"),
+                (3, "codex", 103, None),
+            ],
+        )
+
+    def test_codex_agent_pid_is_saved_to_the_legacy_diagnostic_column(self):
+        database_path = self.create_schema_seven_database()
+        execution = self.database.StepExecution("old-run", 1, 1, "1", "hash", 1)
+        self.database.record_run_diagnostic(
+            "old-run", "codex_started", "started", execution=execution,
+            agent_harness="codex", agent_pid=123,
+        )
+        with closing(sqlite3.connect(database_path)) as connection:
+            row = connection.execute(
+                "SELECT codex_pid FROM run_diagnostic WHERE stage = 'codex_started'"
+            ).fetchone()
+        self.assertEqual(row, (123,))
 
     def test_migration_preserves_diagnostic_order_in_history(self):
         database_path = self.create_schema_seven_database()

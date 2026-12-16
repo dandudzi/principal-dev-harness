@@ -110,7 +110,7 @@ class MigrationTests(unittest.TestCase):
                 """
             ).fetchall()
 
-        self.assertEqual(version, (8,))
+        self.assertEqual(version, (9,))
         self.assertEqual(settings, [("legacy-run", '{"work": "review"}')])
         self.assertEqual(steps, [("review", "4", "old-hash")])
         self.assertEqual(
@@ -196,7 +196,7 @@ class MigrationTests(unittest.TestCase):
                 "SELECT attempt FROM worklog WHERE origin_id IS NULL"
             ).fetchall()
 
-        self.assertEqual(version, (8,))
+        self.assertEqual(version, (9,))
         self.assertEqual(runs, [("run-1", "running")])
         self.assertEqual(attempts, [(1,)])
 
@@ -261,7 +261,7 @@ class MigrationTests(unittest.TestCase):
                     """
                 )
 
-        self.assertEqual(version, (8,))
+        self.assertEqual(version, (9,))
         self.assertEqual(preserved, [("v4-run", 1, 1, "running")])
 
     def test_next_migration_preserves_old_history_with_an_unknown_harness_version(self):
@@ -287,14 +287,14 @@ class MigrationTests(unittest.TestCase):
             history = database.execute(
                 "SELECT run_id, config_hash, harness_version FROM workflow_run"
             ).fetchall()
-        self.assertEqual(version, (8,))
+        self.assertEqual(version, (9,))
         self.assertEqual(history, [("old-run", "old-hash", None)])
 
     def test_newer_database_schema_fails_without_changing_saved_state(self):
         subprocess.run(self.command, cwd=self.root, check=True)
         database_path = self.database_path
         with closing(sqlite3.connect(database_path, autocommit=True)) as database:
-            database.execute("PRAGMA user_version = 9")
+            database.execute("PRAGMA user_version = 10")
         before = database_path.read_bytes()
 
         result = subprocess.run(self.command, cwd=self.root, capture_output=True, text=True)

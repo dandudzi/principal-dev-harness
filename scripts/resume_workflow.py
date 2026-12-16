@@ -5,6 +5,7 @@ from contextlib import chdir
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from agent_harness import agent_tool_name
 from database import (
     DATABASE_PATH,
     InteractiveHandoffState,
@@ -21,7 +22,7 @@ from database import (
     record_step_outcome,
     reopen_workflow_run,
 )
-from interactive import has_foreground_terminal
+from interactive import has_foreground_terminal, interactive_agent_harness
 from main import InteractiveLaunchRequested, run_steps, utc_timestamp
 from run_lock import RunLockError, guard_interactive_run, lock_run
 from runtime import require_harness_version
@@ -52,14 +53,14 @@ def _load_unfinished_run(run_id: str) -> ResumeState:
 
 
 def _apply_interactive_exit(
-    workflow: ValidatedWorkflow, state: ResumeState, handoff: InteractiveHandoffState,
+    workflow: ValidatedWorkflow, state: ResumeState, handoff: InteractiveHandoffState, harness: str,
 ) -> InteractiveOutcome:
     if handoff.launch_error is not None:
         return InteractiveOutcome("failed", handoff.launch_error)
     if handoff.exit_code is not None and (handoff.exit_code < 0 or handoff.exit_code == 130):
         return InteractiveOutcome("interrupted", "interrupted")
     if handoff.exit_code != 0:
-        return InteractiveOutcome("failed", "codex_exit_nonzero")
+        return InteractiveOutcome("failed", f"{harness}_exit_nonzero")
     if handoff.execution.step_index > len(workflow.steps):
         raise ResumeStateUnavailable("Interactive handoff has an invalid step index.")
     step = workflow.steps[handoff.execution.step_index - 1]
@@ -87,12 +88,11 @@ def _apply_interactive_exit(
     return InteractiveOutcome("succeeded", outputs=outputs)
 
 
-def _resume_from_directory(state: ResumeState, *, automatic: bool) -> int | InteractiveLaunchRequested:
+def _resume_from_directory(state: ResumeState) -> int | InteractiveLaunchRequested:
     config_path = Path(state.config_path)
     try:
-        workflow = prepare_workflow(
-            config_path, state.cli_settings, expected_hash=state.config_hash, verify_skills=not automatic,
-        )
+        # A saved exit can be applied even if the agent is no longer installed.
+        workflow = prepare_workflow(config_path, state.cli_settings, expected_hash=state.config_hash)
     except OSError as error:
         raise ValueError(f"Could not read the original workflow file {config_path}.") from error
     except ValueError as error:
@@ -115,7 +115,10 @@ def _resume_from_directory(state: ResumeState, *, automatic: bool) -> int | Inte
         ):
             raise ResumeStateUnavailable("Interactive handoff does not match saved progress.")
         if handoff.phase == "exited":
-            outcome = _apply_interactive_exit(workflow, state, handoff)
+            step = workflow.steps[handoff.execution.step_index - 1]
+            harness = interactive_agent_harness(workflow.context, step.config)
+            tool = agent_tool_name(harness)
+            outcome = _apply_interactive_exit(workflow, state, handoff, harness)
             if outcome.paused:
                 if state.status == "running":
                     finish_workflow_run(state.run_id, "interrupted", utc_timestamp())
@@ -124,8 +127,8 @@ def _resume_from_directory(state: ResumeState, *, automatic: bool) -> int | Inte
                     execution=handoff.execution,
                 )
                 LOGGER.error(
-                    "Paused. Codex exited before writing the required output. Run harness resume %s",
-                    state.run_id,
+                    "Paused. %s exited before writing the required output. Run harness resume %s",
+                    tool, state.run_id,
                 )
                 return 130
             if state.status != "running":
@@ -145,8 +148,7 @@ def _resume_from_directory(state: ResumeState, *, automatic: bool) -> int | Inte
             record_run_diagnostic(
                 state.run_id, "step_outcome_saved", "saved", execution=handoff.execution,
             )
-            name = workflow.steps[handoff.execution.step_index - 1].name
-            position = f"[{handoff.execution.step_index}/{len(workflow.steps)}] {name}"
+            position = f"[{handoff.execution.step_index}/{len(workflow.steps)}] {step.name}"
             message = f"{position} {status} in {handoff.duration_ns / 1_000_000_000:.3f} s"
             if error_category:
                 message += f" ({error_category})"
@@ -156,7 +158,7 @@ def _resume_from_directory(state: ResumeState, *, automatic: bool) -> int | Inte
                     LOGGER.info("Workflow complete.")
                     return 0
                 if status == "interrupted":
-                    LOGGER.error("Paused. Codex was interrupted. Run harness resume %s", state.run_id)
+                    LOGGER.error("Paused. %s was interrupted. Run harness resume %s", tool, state.run_id)
                     return 130
                 LOGGER.error("Workflow failed.")
                 return 1
@@ -209,7 +211,7 @@ def resume_workflow(run_id: str, *, automatic: bool = False) -> int:
                     raise ValueError("This run belongs to a different checkout.")
                 try:
                     with chdir(state.working_directory):
-                        outcome = _resume_from_directory(state, automatic=automatic)
+                        outcome = _resume_from_directory(state)
                 except OSError as error:
                     raise ValueError("Could not enter the original working directory.") from error
     except RunLockError as error:

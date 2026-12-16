@@ -14,6 +14,7 @@ import unittest
 from contextlib import closing
 from hashlib import sha256
 
+from agent_fixtures import install_codex_fixture
 from test_workflow import PROJECT, WorkflowTestCase
 
 
@@ -75,13 +76,18 @@ steps: [$articulate_problem]
 """
 
 
+
+
 class InteractiveWorkflowTestCase(WorkflowTestCase):
-    def install_codex(self, body):
-        executable = self.root / "bin" / "codex"
-        executable.parent.mkdir(exist_ok=True)
-        executable.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-        executable.chmod(0o755)
-        return executable
+    def install_codex(self, body, *, custom_metadata=False):
+        return install_codex_fixture(self.root / "bin", body, custom_metadata=custom_metadata)
+
+    def run_script(self, *arguments, script="main", answers="", cwd=None, environment=None):
+        path = os.pathsep.join((str(self.root / "bin"), os.environ["PATH"]))
+        return super().run_script(
+            *arguments, script=script, answers=answers, cwd=cwd,
+            environment={"PATH": path, **(environment or {})},
+        )
 
     def start_in_terminal(self, *arguments, script="main", environment=None, cwd=None, command=None):
         pid, master = pty.fork()
@@ -141,7 +147,7 @@ class InteractiveWorkflowTestCase(WorkflowTestCase):
         self.fail(f"terminal workflow did not show {text!r}: {output.decode(errors='replace')}")
 
     def replace_database_with_schema_seven_copy(self):
-        """Build a real v7 database from the current v8 run without using v8 tables as legacy tables."""
+        """Copy the current run into a database with the original v7 schema."""
         legacy = self.database.with_name("db-v7.sqlite3")
         migrations = self.root / "scripts" / "migrations"
         with closing(sqlite3.connect(self.database)) as source, closing(sqlite3.connect(legacy)) as target:
@@ -170,7 +176,7 @@ class InteractiveWorkflowTestCase(WorkflowTestCase):
             diagnostics = source.execute("""
                 SELECT diagnostic_source_id, run_id, step_index, attempt, changed_at,
                        diagnostic_stage, diagnostic_result, diagnostic_process_id,
-                       diagnostic_codex_pid, diagnostic_exit_code, diagnostic_lock_path
+                       diagnostic_agent_pid, diagnostic_exit_code, diagnostic_lock_path
                 FROM worklog WHERE record_kind = 'handoff_diagnostic' ORDER BY id
             """).fetchall()
             target.executemany("""
@@ -223,6 +229,12 @@ if 'app-server' in sys.argv[1:]:
                 'jsonrpc': '2.0', 'id': request['id'], 'result': {},
             }), flush=True)
             continue
+        if request['method'] == 'model/list':
+            print(json.dumps({'id': request['id'], 'result': {'data': [{
+                'id': 'gpt-6.2-sol', 'model': 'gpt-6.2-sol', 'isDefault': True,
+                'supportedReasoningEfforts': [{'reasoningEffort': 'high'}],
+            }]}}), flush=True)
+            continue
         if request['method'] != 'skills/list':
             continue
         print(json.dumps({
@@ -242,7 +254,7 @@ for value in paths:
     assert output.parent.parent.parent == Path.cwd()
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text('Defined problem', encoding='utf-8')
-""")
+""", custom_metadata=True)
         environment["PATH"] = os.pathsep.join((str(codex.parent), str(command.parent), os.environ["PATH"]))
         environment["CODEX_ARGUMENTS"] = str(codex_arguments)
 
@@ -400,6 +412,7 @@ steps: [$collect]
         self.assertFalse(self.database.exists())
 
     def test_legacy_inline_codex_with_explicit_default_agent_accepts_agents_input(self):
+        self.install_codex("pass\n")
         self.write_workflow("""\
 settings:
   dir: ./.plans/review
@@ -1196,9 +1209,13 @@ Path('.plans/review/problem_definition.md').write_text('Defined problem', encodi
 
     def test_missing_codex_records_the_fixed_launch_error(self):
         (self.root / "problem_definition.md.template").write_text("Guide", encoding="utf-8")
+        self.install_codex("pass\n")
         self.write_workflow(WORK_SETTINGS + INTERACTIVE + "steps: [$work_settings, $articulate_problem]\n")
 
-        pid, master = self.start_in_terminal("--set", "work-name=review")
+        pid, master = self.start_in_terminal()
+        self.wait_for_terminal_text(master, "work-name (mandatory)")
+        (self.root / "bin" / "codex").unlink()
+        os.write(master, b"review\n\n")
         return_code, terminal = self.wait_for_terminal_process(pid, master)
 
         self.assertEqual(return_code, 1, terminal)
@@ -1313,7 +1330,8 @@ print(record_interactive_exit(handoff, exit_code=0, launch_error=None,
         self.assertEqual(self._record_exit(run_id), "True")
         self.assertEqual(self._record_exit(run_id), "False")
         self._kill_launcher_and_codex(launcher_pid, master, codex_pid)
-        resumed = self.run_script(run_id, script="resume_workflow")
+        (self.root / "bin" / "codex").unlink()
+        resumed = self.run_script(run_id, script="resume_workflow", environment={"PATH": str(self.root / "bin")})
 
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         self.assertEqual(

@@ -254,6 +254,38 @@ class RunHistoryTests(unittest.TestCase):
         self.assertNotIn('secret', result.stdout)
         self.assertNotIn('private', result.stdout)
 
+    def test_history_shows_agent_harness_and_opencode_sessions_by_attempt(self):
+        self.apply_current_migrations()
+        with closing(sqlite3.connect(self.database_path, autocommit=True)) as database:
+            database.execute(
+                """
+                INSERT INTO workflow_run
+                (run_id, config_path, config_hash, step_count, started_at, status)
+                VALUES ('agent-run', 'workflow.yml', 'hash', 1, '2026-01-01T00:00:00Z', 'running')
+                """
+            )
+            database.executemany(
+                """
+                INSERT INTO worklog
+                (run_id, changed_at, step_index, attempt, record_kind, diagnostic_stage,
+                 diagnostic_result, diagnostic_process_id, diagnostic_agent_harness,
+                 diagnostic_agent_session_id)
+                VALUES ('agent-run', ?, 1, ?, 'handoff_diagnostic', 'agent_session_created',
+                        'created', 10, 'opencode', ?)
+                """,
+                [
+                    ('2026-01-01T00:00:01Z', 1, 'session-one'),
+                    ('2026-01-01T00:00:02Z', 2, 'session-two'),
+                ],
+            )
+
+        result = self.run_history('agent-run')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('OpenCode session created: session-one.', result.stdout)
+        self.assertIn('OpenCode session created: session-two.', result.stdout)
+        self.assertLess(result.stdout.index('session-one'), result.stdout.index('session-two'))
+
     def test_history_reports_unknown_run_and_keeps_a_missing_database_absent(self):
         self.apply_current_migrations()
 
