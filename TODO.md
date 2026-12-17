@@ -12,4 +12,4 @@
   - Save checkpoints in the SQLite `run_diagnostic` table. Record the run ID, step, attempt, timestamp, and result for Codex exit, saved exit, automatic resume, lock acquisition, and the saved step outcome. On lock errors, include the lock path, the PID trying to acquire it, and the Codex child PID when available. Write diagnostics independently of the workflow lock.
   - Show the last successful handoff stage and the reason continuation stopped in `harness history`. Show `resume pending` in `harness list session` when the exit is saved and no process holds the lock. Keep step outcomes in `worklog` and use `event` for workflow messages.
   - Hold the interactive lock in another process after Codex exits. Verify that history explains why automatic resume stopped and that the session list shows `resume pending` after the lock is free.
-- [ ] Add shell tab completion for `harness` commands and options.
+- [x] Add shell tab completion for `harness` commands and options.

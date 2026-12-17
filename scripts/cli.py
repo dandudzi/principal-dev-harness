@@ -64,22 +64,27 @@ def update_gitignore() -> bool:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        prog="harness",
-        description=(
-            "Run workflow.yml in the current directory.\n\n"
+    command, *arguments = sys.argv[1:] or [""]
+    explicit_run = command == "run"
+    description = "Run workflow.yml in the current directory."
+    if not explicit_run:
+        description += (
+            "\n\n"
             "Commands\n"
+            "  run               Run workflow.yml in the current directory.\n"
             "  init              Create a starter workflow.yml.\n"
             "  history <run-id>  Show saved run and step history.\n"
             "  list session      Show up to 10 recent resumable workflow runs.\n"
             "  resume <run-id>   Continue an unfinished run."
-        ),
+        )
+    parser = argparse.ArgumentParser(
+        prog="harness run" if explicit_run else "harness",
+        description=description,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=harness_version())
     parser.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
 
-    command, *arguments = sys.argv[1:] or [""]
     scripts = {"history": "run_history.py", "list": "list_sessions.py", "resume": "resume_workflow.py"}
     if command in scripts:
         os.execv(sys.executable, [sys.executable, str(RUNTIME_DIRECTORY / scripts[command]), *arguments])
@@ -101,7 +106,7 @@ def main() -> None:
             print("Updated .gitignore.")
         return
 
-    options = parser.parse_args()
+    options = parser.parse_args(arguments if explicit_run else None)
     os.execv(sys.executable, [
         sys.executable, str(RUNTIME_DIRECTORY / "main.py"),
         *(f"--set={value}" for value in options.set),

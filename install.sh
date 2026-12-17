@@ -10,6 +10,29 @@ fail() {
     exit 1
 }
 
+install_completion() (
+    source_file=$1
+    target=$2
+    destination=${target%/*}
+    marker='# Managed by the Principal Dev Harness installer.'
+    if [ -L "$target" ] || { [ -e "$target" ] && {
+        [ ! -f "$target" ] || ! head -n 2 "$target" | grep -Fxq "$marker"
+    }; }; then
+        printf 'Keeping existing shell completion at %s.\n' "$target" >&2
+        return 0
+    fi
+
+    if mkdir -p "$destination" && temporary=$(mktemp "$destination/.harness-completion.XXXXXX"); then
+        trap 'rm -f -- "$temporary"' EXIT
+        if cp "$source_file" "$temporary" && mv -f "$temporary" "$target"; then
+            printf 'Installed shell completion at %s.\n' "$target"
+            return 0
+        fi
+    fi
+    printf 'Could not install shell completion at %s.\n' "$target" >&2
+    return 0
+)
+
 if ! command -v "$python_command" >/dev/null 2>&1; then
     fail "Python $required_python.x is required. Install it and set PYTHON if needed."
 fi
@@ -98,6 +121,23 @@ fi
 ln -s "$environment/bin/harness" "$candidate_link"
 mv -f "$candidate_link" "$command_link"
 activated=true
+
+bash_user_dir=${BASH_COMPLETION_USER_DIR-}
+while [ "${bash_user_dir#:}" != "$bash_user_dir" ]; do
+    bash_user_dir=${bash_user_dir#:}
+done
+bash_user_dir=${bash_user_dir%%:*}
+bash_user_dir=${bash_user_dir:-${XDG_DATA_HOME:-$local_root/share}/bash-completion}
+zsh_completion="$script_dir/completions/zsh/_harness"
+install_completion "$zsh_completion" "$local_root/share/zsh/site-functions/_harness"
+# Oh My Zsh adds its custom completion directory to fpath before compinit.
+oh_my_zsh=${ZSH:-$HOME/.oh-my-zsh}
+if [ -f "$oh_my_zsh/oh-my-zsh.sh" ]; then
+    zsh_custom=${ZSH_CUSTOM:-$oh_my_zsh/custom}
+    install_completion "$zsh_completion" "$zsh_custom/completions/_harness"
+fi
+install_completion "$script_dir/completions/bash/harness.bash" "$bash_user_dir/completions/harness.bash"
+printf 'For shell completion setup, see the Install section in AGENTS.md.\n'
 
 case ":${PATH-}:" in
     *":$bin_dir:"*) ;;

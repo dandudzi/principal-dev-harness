@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
-from agent_fixtures import install_codex_fixture
+from agent_fixtures import STARTER_OPENCODE_MODEL, install_codex_fixture, install_opencode_fixture
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -460,12 +460,18 @@ steps: [$stop]
         shutil.copytree(PROJECT / "examples", self.root / "examples")
         starter = (PROJECT / "examples" / "workflow.yml").read_text(encoding="utf-8")
         self.write_workflow(starter.replace("  skills:\n    - grilling\n", ""))
-        codex = install_codex_fixture(self.root / "bin", "pass\n")
+        bin_dir = self.root / "bin"
+        install_codex_fixture(bin_dir, "pass\n")
+        install_opencode_fixture(bin_dir, model=STARTER_OPENCODE_MODEL)
 
         result = subprocess.run(
             ["./harness", "--set", "work-name=launcher"],
             cwd=self.root, input="", capture_output=True, text=True,
-            env={**os.environ, "PATH": os.pathsep.join((str(codex.parent), os.environ["PATH"]))},
+            env={
+                **os.environ,
+                "PATH": os.pathsep.join((str(bin_dir), os.defpath)),
+                "OPENCODE_FIXTURE_LOG": str(self.root / "opencode.jsonl"),
+            },
         )
 
         self.assertEqual(result.returncode, 130, result.stderr)

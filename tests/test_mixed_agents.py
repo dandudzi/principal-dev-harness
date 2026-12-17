@@ -5,6 +5,7 @@ import subprocess
 import sys
 import unittest
 
+from agent_fixtures import install_opencode_fixture
 from test_interactive_workflow import InteractiveWorkflowTestCase, shared_interactive_workflow
 from test_workflow import PROJECT
 
@@ -83,79 +84,9 @@ for value in re.findall(r'^Write output file: (.+)$', sys.argv[-1], re.M):
     output.write_text('Draft from Codex', encoding='utf-8')
 """
 
-OPENCODE_DOUBLE = """\
-import json
-import os
-import re
-import sys
-from pathlib import Path
-
-arguments = sys.argv[1:]
-log = Path(os.environ['OPENCODE_FIXTURE_LOG'])
-operations = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-entry = {'argv': arguments, 'cwd': os.getcwd()}
-with log.open('a') as stream:
-    print(json.dumps(entry), file=stream)
-
-model = {'providerID': 'openrouter', 'id': 'vendor/model',
-         'variants': [{'id': 'low'}, {'id': 'high'}]}
-if arguments[:1] == ['api']:
-    operation = arguments[1]
-    if operation == 'model.default':
-        value = None
-    elif operation == 'model.list':
-        if os.environ.get('OPENCODE_FIXTURE_BAD_METADATA'):
-            print('malformed metadata')
-            raise SystemExit
-        value = [model]
-    elif operation == 'config.get':
-        print(json.dumps([{'type': 'document', 'info': {
-            'model': {'providerID': 'openrouter', 'model': 'vendor/model'},
-        }}]))
-        raise SystemExit
-    elif operation == 'skill.list':
-        value = [] if os.environ.get('OPENCODE_FIXTURE_SKILL') == 'missing' else [{'id': 'grilling'}]
-    elif operation == 'agent.list':
-        denied = os.environ.get('OPENCODE_FIXTURE_SKILL') == 'denied' or Path('disable-opencode-skill').exists()
-        effect = 'deny' if denied else 'ask'
-        value = [{'id': 'build', 'mode': 'primary', 'hidden': False,
-                  'permissions': [{'action': 'skill', 'resource': '*', 'effect': effect}]}]
-    elif operation == 'session.create':
-        if os.environ.get('OPENCODE_FIXTURE_EXIT') == 'launch':
-            raise SystemExit(1)
-        count = sum(item.get('argv', [])[:2] == ['api', 'session.create'] for item in operations)
-        value = {'id': f'ses_fixture{count + 1}'}
-    else:
-        raise AssertionError(arguments)
-    print(json.dumps({'data': value}))
-    raise SystemExit
-
-assert arguments[0] == '--session', arguments
-assert sys.stdin.isatty() and sys.stdout.isatty()
-with log.open('a') as stream:
-    print(json.dumps({'launch': arguments[1], 'cwd': os.getcwd(),
-                      'inline': os.environ.get('OPENCODE_CLI_CONFIG_CONTENT')}), file=stream)
-mode = os.environ.get('OPENCODE_FIXTURE_EXIT', 'write')
-if mode == 'nonzero':
-    raise SystemExit(8)
-if mode == 'missing' or (mode == 'retry' and arguments[1] == 'ses_fixture1'):
-    raise SystemExit(0)
-prompt = arguments[-1]
-for value in re.findall(r'^Input file: (.+)$', prompt, re.M):
-    assert Path(json.loads(value)).read_text() == 'Draft from Codex'
-for value in re.findall(r'^Write output file: (.+)$', prompt, re.M):
-    output = Path(json.loads(value))
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text('Result from OpenCode', encoding='utf-8')
-"""
-
-
 class MixedAgentsTestCase(InteractiveWorkflowTestCase):
     def install_opencode(self):
-        binary = self.root / "bin" / "opencode"
-        binary.parent.mkdir(exist_ok=True)
-        binary.write_text(f"#!{sys.executable}\n{OPENCODE_DOUBLE}", encoding="utf-8")
-        binary.chmod(0o755)
+        install_opencode_fixture(self.root / "bin")
 
     def environment(self, **overrides):
         return {
@@ -372,14 +303,18 @@ class MixedInteractiveTests(MixedAgentsTestCase):
     def test_installed_command_runs_mixed_workflow_after_source_deletion(self):
         source = self.root / "checkout"
         source.mkdir()
-        for directory in ("scripts", "examples"):
+        for directory in ("scripts", "examples", "completions"):
             shutil.copytree(PROJECT / directory, source / directory)
         for name in ("pyproject.toml", "install.sh", "LICENSE"):
             shutil.copy2(PROJECT / name, source / name)
         home = self.root / "user"
         home.mkdir()
         install = subprocess.run(
-            [str(source / "install.sh")], cwd=self.root, env={**os.environ, "HOME": str(home), "PYTHON": sys.executable},
+            [str(source / "install.sh")], cwd=self.root,
+            env=dict(
+                os.environ, HOME=str(home), PYTHON=sys.executable,
+                XDG_DATA_HOME=str(home / ".local/share"), BASH_COMPLETION_USER_DIR="", ZSH="", ZSH_CUSTOM="",
+            ),
             capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(install.returncode, 0, install.stderr)

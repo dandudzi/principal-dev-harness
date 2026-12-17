@@ -1,0 +1,40 @@
+#compdef harness
+# Managed by the Principal Dev Harness installer.
+
+local -a choices
+local -a help_options=(
+    '-h:Show help and exit'
+    '--help:Show help and exit'
+)
+local -a run_options=(
+    "${help_options[@]}"
+    '--version:Show the Harness version'
+    '--set:Set a run value as NAME=VALUE'
+)
+
+[[ $PREFIX == *=* || ${words[CURRENT-1]} == --set ]] && return 0
+
+if (( CURRENT == 2 )); then
+    choices=(
+        'run:Start the workflow in this directory'
+        'init:Create a starter workflow.yml'
+        'history:Show saved run and step history'
+        'list:List resumable workflow runs'
+        'resume:Continue an unfinished run'
+        "${run_options[@]}"
+    )
+else
+    case $words[2] in
+        run|-*) choices=("${run_options[@]}") ;;
+        list)
+            choices=("${help_options[@]}")
+            if (( CURRENT == 3 )); then
+                choices+=('session:Show up to 10 recent resumable runs')
+            fi
+            ;;
+        init|history|resume) choices=("${help_options[@]}") ;;
+        *) return 0 ;;
+    esac
+fi
+
+_describe 'Harness' choices

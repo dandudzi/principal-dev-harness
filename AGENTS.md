@@ -19,6 +19,32 @@ python3 --version
 
 If the installer reports that `~/.local/bin` is absent from `PATH`, add it in your shell configuration. Set `PYTHON` when the required Python executable has another name.
 
+### Enable shell completion
+
+The installer copies completion files for Zsh and Bash and prints their paths. It preserves any custom Harness completion files and leaves your shell startup files under your control.
+
+- **Oh My Zsh.** Open a new shell after installation. The installer places completion in the custom completion directory. If you use custom paths, export `ZSH` and `ZSH_CUSTOM` before you run the installer. [Oh My Zsh settings](https://github.com/ohmyzsh/ohmyzsh/wiki/Settings)
+- **Other Zsh setups.** If your shell already loads `~/.local/share/zsh/site-functions`, open a new shell. Otherwise, add this line before the existing `compinit` call in your Zsh startup configuration.
+
+  ```zsh
+  fpath=("$HOME/.local/share/zsh/site-functions" "${fpath[@]}")
+  ```
+
+  If you do not already use `compinit`, add these two lines after the `fpath` line.
+
+  ```zsh
+  autoload -Uz compinit
+  compinit
+  ```
+
+- **Bash.** If `bash-completion` is enabled, open a new shell. Otherwise, source the completion file from your Bash startup configuration. Use the printed path if you set `BASH_COMPLETION_USER_DIR` or `XDG_DATA_HOME`.
+
+  ```bash
+  source "$HOME/.local/share/bash-completion/completions/harness.bash"
+  ```
+
+Type `harness r` and press Tab twice to see `run` and `resume`. Type `harness list s` and press Tab to complete `session`.
+
 ## Start a project
 
 Install and configure Codex separately. Make the `grilling` skill available to Codex to run the starter workflow. In the project directory, run this command to create the starter workflow and add local Git ignore rules. If `workflow.yml` already exists, Harness asks before replacing it with the starter. Press Enter to keep the current workflow and add any missing ignore rules.
@@ -27,7 +53,7 @@ Install and configure Codex separately. Make the `grilling` skill available to C
 harness init
 ```
 
-The starter keeps run files under `./.plans/`. Run `harness` from the project directory. The command requires `workflow.yml` there and validates it before it creates local state. Steps and Codex start in that directory. Custom script and template paths are relative to the workflow file. SQLite and run locks are stored in `./.harness/`. `harness init` adds these rules to the project's `.gitignore`.
+The starter keeps run files under `./.plans/`. Use `harness run` or `harness` from the project directory. Both forms require `workflow.yml` there and validate it before creating local state. Steps and the agent harness start in that directory. Custom script and template paths are relative to the workflow file. SQLite and run locks are stored in `./.harness/`. `harness init` adds these rules to the project's `.gitignore`.
 
 ```gitignore
 /.plans/
@@ -61,6 +87,8 @@ mise exec -- python -m venv .venv
 ```
 
 Put Python scripts in `scripts/` and add test modules named `test_*.py` in `tests/`. The starter test checks that the scripts directory exists and that its Python files compile.
+
+Install Zsh and Bash to run the interactive completion tests for both shells.
 
 The test suite also checks that the pinned Python runtime can read TOML with `tomllib` and run a SQLite query with `sqlite3`.
 

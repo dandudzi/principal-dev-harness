@@ -14,7 +14,7 @@ import unittest
 from contextlib import closing
 from hashlib import sha256
 
-from agent_fixtures import install_codex_fixture
+from agent_fixtures import STARTER_OPENCODE_MODEL, install_codex_fixture, install_opencode_fixture
 from test_workflow import PROJECT, WorkflowTestCase
 
 
@@ -194,7 +194,7 @@ class InstalledWorkflowTests(InteractiveWorkflowTestCase):
     def test_installed_starter_survives_source_deletion_and_same_version_reinstall(self):
         source = self.root / "source checkout"
         source.mkdir()
-        for directory in ("scripts", "examples"):
+        for directory in ("scripts", "examples", "completions"):
             shutil.copytree(PROJECT / directory, source / directory, ignore=shutil.ignore_patterns("__pycache__"))
         for name in ("install.sh", "pyproject.toml", "LICENSE"):
             shutil.copy2(PROJECT / name, source / name)
@@ -213,7 +213,10 @@ class InstalledWorkflowTests(InteractiveWorkflowTestCase):
         self.database = project / ".harness" / "db.sqlite3"
         codex_arguments = self.root / "installed-codex-arguments.jsonl"
         command = home / ".local" / "bin" / "harness"
-        environment = dict(os.environ, HOME=str(home), PYTHON=sys.executable)
+        environment = dict(
+            os.environ, HOME=str(home), PYTHON=sys.executable,
+            XDG_DATA_HOME=str(home / ".local/share"), BASH_COMPLETION_USER_DIR="", ZSH="", ZSH_CUSTOM="",
+        )
         codex = self.install_codex("""\
 import json
 import os
@@ -257,6 +260,8 @@ for value in paths:
 """, custom_metadata=True)
         environment["PATH"] = os.pathsep.join((str(codex.parent), str(command.parent), os.environ["PATH"]))
         environment["CODEX_ARGUMENTS"] = str(codex_arguments)
+        install_opencode_fixture(codex.parent, model=STARTER_OPENCODE_MODEL)
+        environment["OPENCODE_FIXTURE_LOG"] = str(self.root / "opencode.jsonl")
 
         def run(*arguments, answer=""):
             return subprocess.run(
@@ -270,7 +275,7 @@ for value in paths:
         started = run(str(command), "init")
         self.assertEqual(started.returncode, 0, started.stderr)
         self.assertEqual({file.name for file in project.iterdir()}, {"workflow.yml", ".gitignore"})
-        paused = run(str(command), "--set", "work-name=review")
+        paused = run(str(command), "run", "--set", "work-name=review")
         self.assertEqual(paused.returncode, 130, paused.stderr)
         run_id = paused.stdout.strip()
         listed = run(str(command), "list", "session")
@@ -283,6 +288,10 @@ for value in paths:
         self.assertNotEqual(command.resolve(), previous_install)
         shutil.rmtree(extracted)
         self.assertEqual(run(str(command), "--version").stdout.strip(), version)
+        zsh_completion = home / ".local/share/zsh/site-functions/_harness"
+        self.assertTrue(zsh_completion.is_file())
+        bash_completion = home / ".local/share/bash-completion/completions/harness.bash"
+        self.assertTrue(bash_completion.is_file())
 
         pid, terminal = self.start_in_terminal(
             "resume", run_id, command=[str(command)], cwd=project, environment=environment,
@@ -291,10 +300,10 @@ for value in paths:
         self.assertEqual(exit_code, 0, output)
         self.assertIn("Workflow complete.", output)
         self.assertNotIn("[2/4] work_settings started", output)
-        self.assertEqual((project / ".plans/review/articulated_problem.md").read_text(), "Defined problem")
+        self.assertEqual((project / ".plans/review/articulated_problem.md").read_text(), "Result from OpenCode")
         self.assertEqual((project / ".plans/review/problem_definition.md").read_text(), "Defined problem")
         launches = [json.loads(line) for line in codex_arguments.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(launches), 2)
+        self.assertEqual(len(launches), 1)
         self.assertEqual(launches[0][:-1], [
             "--model", "gpt-6.2-sol",
             "-c", 'model_reasoning_effort="high"',
@@ -302,7 +311,7 @@ for value in paths:
             "-c", 'approvals_reviewer="auto_review"',
             "--",
         ])
-        self.assertIn("$grilling", launches[1][-1])
+        self.assertIn("$grilling", launches[0][-1])
         self.assertEqual(self.rows()[run_id], {"work-name": "review", "dir": "./.plans/review"})
         self.assertEqual(self.database_rows("SELECT run_id, status, harness_version FROM workflow_run"), [
             (run_id, "succeeded", version),

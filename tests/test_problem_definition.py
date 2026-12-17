@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 
+from agent_fixtures import STARTER_OPENCODE_MODEL, install_opencode_fixture
 from test_interactive_workflow import InteractiveWorkflowTestCase
 from test_workflow import PROJECT
 
@@ -56,7 +57,7 @@ steps: [$workflow_validation, $work_settings, $articulate_problem]
 
 
 class ProblemDefinitionWorkflowTests(InteractiveWorkflowTestCase):
-    """Use the public harness command and a JSONL App Server test double."""
+    """Run the public Harness command with agent test doubles."""
 
     def setUp(self):
         super().setUp()
@@ -178,26 +179,31 @@ if mode == 'remove_articulated_before_consumer' and any(path.endswith('articulat
             *arguments, script="cli", environment=environment,
         )
 
-    def test_starter_runs_the_explicit_validation_and_two_fresh_codex_sessions(self):
+    def test_starter_runs_validation_then_fresh_opencode_and_codex_sessions(self):
         self.install_codex_with_skills()
+        install_opencode_fixture(self.root / "bin", model=STARTER_OPENCODE_MODEL)
+        opencode_log = self.root / "opencode.jsonl"
         initialized = self.run_cli("init")
         self.assertEqual(initialized.returncode, 0, initialized.stderr)
         workflow = (self.root / "workflow.yml").read_text(encoding="utf-8")
         self.assertIn("steps:\n  - $workflow_validation\n  - $work_settings", workflow)
         self.assertIn("  - $problem_definition", workflow)
 
-        environment = self.codex_environment()
+        environment = self.codex_environment(OPENCODE_FIXTURE_LOG=str(opencode_log))
         pid, terminal = self.start_cli_in_terminal(
             "--set", "work-name=review", environment=environment,
         )
         return_code, output = self.wait_for_terminal_process(pid, terminal)
 
         self.assertEqual(return_code, 0, output)
+        self.assertLess(output.index("terminal OpenCode session"), output.index("terminal Codex session"))
+        opencode_records = [json.loads(line) for line in opencode_log.read_text(encoding="utf-8").splitlines()]
+        [opencode_launch] = [entry["argv"] for entry in opencode_records if entry.get("argv", [])[:1] == ["--session"]]
+        self.assertIn("articulated_problem.md", opencode_launch[-1])
         launches = self.launch_records()
-        self.assertEqual(len(launches), 2)
+        self.assertEqual(len(launches), 1)
+        self.assertIn("$grilling", launches[0]["prompt"])
         self.assertIn("articulated_problem.md", launches[0]["prompt"])
-        self.assertIn("$grilling", launches[1]["prompt"])
-        self.assertIn("articulated_problem.md", launches[1]["prompt"])
         self.assertTrue((self.root / ".plans/review/problem_definition.md").is_file())
         self.assertEqual(
             self.database_rows(
